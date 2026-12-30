@@ -1,0 +1,213 @@
+/// Error types, runtime type tags, and caret diagnostic formatting for JMESPath.
+namespace jmespath
+
+/// JMESPath specification data types.
+@derive(Copy, std.Eq, std.Show)
+pub enum JmespathType {
+    Null,
+    String,
+    Number,
+    Boolean,
+    Array,
+    Object,
+    Expref,
+}
+
+/// Returns the JMESPath specification name for a `JmespathType` (as returned by `type()`).
+pub fn JmespathType.as_str(t: JmespathType) -> str {
+    match t {
+        .Null => "null",
+        .String => "string",
+        .Number => "number",
+        .Boolean => "boolean",
+        .Array => "array",
+        .Object => "object",
+        .Expref => "expref",
+    }
+}
+
+/// Runtime errors raised during JMESPath evaluation.
+@derive(std.Eq, std.Show)
+pub enum RuntimeError {
+    /// Raised when a slice uses step `0` (JMESPath `invalid-value`).
+    InvalidSlice,
+    /// Raised when a runtime argument has an invalid value (JMESPath `invalid-value`).
+    InvalidValue { pub message: str },
+    /// Raised when too few arguments are passed to a function (JMESPath `invalid-arity`).
+    NotEnoughArguments { pub expected: u64, pub actual: u64 },
+    /// Raised when too many arguments are passed to a function (JMESPath `invalid-arity`).
+    TooManyArguments { pub expected: u64, pub actual: u64 },
+    /// Raised when an unregistered function is called (JMESPath `unknown-function`).
+    UnknownFunction { pub name: str },
+    /// Raised when a function argument has the wrong JMESPath type (JMESPath `invalid-type`).
+    InvalidType { pub expected: str, pub actual: str, pub position: u64 },
+    /// Raised when an expression reference argument returns an unexpected type (JMESPath `invalid-type`).
+    InvalidReturnType { pub expected: str, pub actual: str, pub position: u64, pub invocation: u64 },
+    /// Raised when evaluation recursion exceeds the configured `max_depth`.
+    MaxDepthExceeded { pub limit: u64 },
+    /// Raised by `search_json` when the JSON input fails RFC 8259 parsing.
+    InvalidJson { pub at: u64, pub message: str },
+}
+
+/// Formats a `RuntimeError` into a concise human-readable message.
+pub fn RuntimeError.format(e: RuntimeError) -> str {
+    match e {
+        .InvalidSlice => "Invalid slice: step cannot be 0",
+        .InvalidValue { message } => "Invalid value: ${message}",
+        .NotEnoughArguments { expected, actual } => "Not enough arguments: expected ${expected}, found ${actual}",
+        .TooManyArguments { expected, actual } => "Too many arguments: expected ${expected}, found ${actual}",
+        .UnknownFunction { name } => "Call to undefined function ${name}",
+        .InvalidType { expected, actual, position } => "Argument ${position} expects type ${expected}, given ${actual}",
+        .InvalidReturnType { expected, actual, position, invocation } => "Argument ${position} must return ${expected} but invocation ${invocation} returned ${actual}",
+        .MaxDepthExceeded { limit } => "Maximum evaluation depth exceeded (limit ${limit})",
+        .InvalidJson { at, message } => "Invalid JSON at byte ${at}: ${message}",
+    }
+}
+
+/// High-level classification of a `JmespathError`.
+@derive(std.Eq, std.Show)
+pub enum ErrorReason {
+    /// Lexical or syntactic error during expression compilation.
+    Parse { pub message: str },
+    /// Error during expression evaluation or JSON input decoding.
+    Runtime { pub error: RuntimeError },
+}
+
+/// Formats an `ErrorReason` into a single-line description.
+pub fn ErrorReason.format(r: ErrorReason) -> str {
+    match r {
+        .Parse { message } => "Parse error: ${message}",
+        .Runtime { error } => "Runtime error: ${error.format()}",
+    }
+}
+
+/// Structured JMESPath compilation or evaluation error with source coordinates.
+@derive(std.Eq, std.Show)
+pub struct JmespathError {
+    /// Byte offset inside `expression` where the error occurred.
+    pub offset: u64,
+    /// Zero-based line index where the error occurred.
+    pub line: u64,
+    /// Zero-based Unicode scalar column on `line` where the error occurred.
+    pub column: u64,
+    /// Original JMESPath expression string.
+    pub expression: str,
+    /// Structured reason for the failure.
+    pub reason: ErrorReason,
+}
+
+/// Computes `(line, column)` (zero-based, counting Unicode scalars) for byte `offset` in `expr`.
+priv fn compute_line_col(expr: str, offset: u64) -> (u64, u64) {
+    let limit: u64 = if offset < expr.len() { offset } else { expr.len() }
+    let line: u64 = 0u64
+    let col: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let dec = std.text.decode_char(expr, i)
+        if dec.len == 0u64 {
+            break
+        }
+        if dec.c == 10u32 {
+            line += 1u64
+            col = 0u64
+        } else {
+            col += 1u64
+        }
+        i += dec.len
+    }
+    (line, col)
+}
+
+/// Constructs a `JmespathError` computing `line` and `column` from `expr` and byte `offset`.
+pub fn JmespathError.new(expr: str, offset: u64, move reason: ErrorReason) -> JmespathError {
+    let (line, column) = compute_line_col(expr, offset)
+    JmespathError {
+        offset,
+        line,
+        column,
+        expression: expr.clone(),
+        reason: move reason,
+    }
+}
+
+/// Constructs a parse `JmespathError` at byte `offset`.
+pub fn JmespathError.parse(expr: str, offset: u64, move message: str) -> JmespathError {
+    JmespathError.new(expr, offset, .Parse { message: move message })
+}
+
+/// Constructs a runtime `JmespathError` at byte `offset`.
+pub fn JmespathError.runtime(expr: str, offset: u64, move error: RuntimeError) -> JmespathError {
+    JmespathError.new(expr, offset, .Runtime { error: move error })
+}
+
+/// Returns `true` if this error is a JMESPath `syntax` error.
+pub fn JmespathError.is_syntax(e: JmespathError) -> bool {
+    e.reason is .Parse { .. }
+}
+
+/// Returns `true` if this error is a JMESPath `invalid-arity` error.
+pub fn JmespathError.is_invalid_arity(e: JmespathError) -> bool {
+    match e.reason {
+        .Runtime { error } => error is .NotEnoughArguments { .. } | .TooManyArguments { .. },
+        .Parse { .. } => false,
+    }
+}
+
+/// Returns `true` if this error is a JMESPath `invalid-type` error.
+pub fn JmespathError.is_invalid_type(e: JmespathError) -> bool {
+    match e.reason {
+        .Runtime { error } => error is .InvalidType { .. } | .InvalidReturnType { .. },
+        .Parse { .. } => false,
+    }
+}
+
+/// Returns `true` if this error is a JMESPath `invalid-value` error (including invalid slice step 0).
+pub fn JmespathError.is_invalid_value(e: JmespathError) -> bool {
+    match e.reason {
+        .Runtime { error } => error is .InvalidSlice | .InvalidValue { .. },
+        .Parse { .. } => false,
+    }
+}
+
+/// Returns `true` if this error is a JMESPath `unknown-function` error.
+pub fn JmespathError.is_unknown_function(e: JmespathError) -> bool {
+    match e.reason {
+        .Runtime { error } => error is .UnknownFunction { .. },
+        .Parse { .. } => false,
+    }
+}
+
+/// Formats `e` with its reason, `(line, column)`, source expression, and a caret `^` pointer.
+pub fn JmespathError.format(e: JmespathError) -> str {
+    let out: str = "${e.reason.format()} (line ${e.line}, column ${e.column})\n"
+    let matched: bool = false
+    let current_line: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = e.expression.len()
+    while i < n {
+        let dec = std.text.decode_char(e.expression, i)
+        if dec.len == 0u64 {
+            break
+        }
+        std.text.push_scalar(mut out, dec.c)
+        if dec.c == 10u32 {
+            current_line += 1u64
+            if current_line == e.line + 1u64 {
+                matched = true
+                for _ in 0u64..e.column {
+                    out.push(" ")
+                }
+                out.push("^\n")
+            }
+        }
+        i += dec.len
+    }
+    if !matched {
+        out.push("\n")
+        for _ in 0u64..e.column {
+            out.push(" ")
+        }
+        out.push("^\n")
+    }
+    out
+}

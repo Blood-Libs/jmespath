@@ -1,0 +1,399 @@
+/// Official JMESPath compliance suite: functions and syntax.
+namespace jmespath
+
+test "compliance: functions #0" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":-1,\"zero\":0,\"numbers\":[-1,3,4,5],\"array\":[-1,3,4,5,\"a\",\"100\"],\"strings\":[\"a\",\"b\",\"c\"],\"decimals\":[1.01,1.2,-1.5],\"str\":\"Str\",\"false\":false,\"empty_list\":[],\"empty_hash\":{},\"objects\":{\"foo\":\"bar\",\"bar\":\"baz\"},\"null_key\":null}")?
+    compliance_expect_result(doc, "abs(foo)", "1")
+    compliance_expect_result(doc, "abs(foo)", "1")
+    compliance_expect_error(doc, "abs(str)", "invalid-type")
+    compliance_expect_result(doc, "abs(array[1])", "3")
+    compliance_expect_result(doc, "abs(array[1])", "3")
+    compliance_expect_error(doc, "abs(`false`)", "invalid-type")
+    compliance_expect_result(doc, "abs(`-24`)", "24")
+    compliance_expect_result(doc, "abs(`-24`)", "24")
+    compliance_expect_error(doc, "abs(`1`, `2`)", "invalid-arity")
+    compliance_expect_error(doc, "abs()", "invalid-arity")
+    compliance_expect_error(doc, "unknown_function(`1`, `2`)", "unknown-function")
+    compliance_expect_result(doc, "avg(numbers)", "2.75")
+    compliance_expect_error(doc, "avg(array)", "invalid-type")
+    compliance_expect_error(doc, "avg('abc')", "invalid-type")
+    compliance_expect_error(doc, "avg(foo)", "invalid-type")
+    compliance_expect_error(doc, "avg(@)", "invalid-type")
+    compliance_expect_error(doc, "avg(strings)", "invalid-type")
+    compliance_expect_result(doc, "avg(empty_list)", "null")
+    compliance_expect_result(doc, "ceil(`1.2`)", "2")
+    compliance_expect_result(doc, "ceil(decimals[0])", "2")
+    compliance_expect_result(doc, "ceil(decimals[1])", "2")
+    compliance_expect_result(doc, "ceil(decimals[2])", "-1")
+    compliance_expect_error(doc, "ceil('string')", "invalid-type")
+    compliance_expect_result(doc, "contains('abc', 'a')", "true")
+    compliance_expect_result(doc, "contains('abc', 'd')", "false")
+    compliance_expect_error(doc, "contains(`false`, 'd')", "invalid-type")
+    compliance_expect_result(doc, "contains(strings, 'a')", "true")
+    compliance_expect_result(doc, "contains(decimals, `1.2`)", "true")
+    compliance_expect_result(doc, "contains(decimals, `false`)", "false")
+    compliance_expect_result(doc, "ends_with(str, 'r')", "true")
+    compliance_expect_result(doc, "ends_with(str, 'tr')", "true")
+    compliance_expect_result(doc, "ends_with(str, 'Str')", "true")
+    compliance_expect_result(doc, "ends_with(str, 'SStr')", "false")
+    compliance_expect_result(doc, "ends_with(str, 'foo')", "false")
+    compliance_expect_error(doc, "ends_with(str, `0`)", "invalid-type")
+    compliance_expect_result(doc, "floor(`1.2`)", "1")
+    compliance_expect_error(doc, "floor('string')", "invalid-type")
+    compliance_expect_result(doc, "floor(decimals[0])", "1")
+    compliance_expect_result(doc, "floor(foo)", "-1")
+    compliance_expect_error(doc, "floor(str)", "invalid-type")
+    compliance_expect_result(doc, "length('abc')", "3")
+    compliance_expect_result(doc, "length('✓foo')", "4")
+    compliance_expect_result(doc, "length('')", "0")
+    compliance_expect_result(doc, "length(@)", "12")
+    compliance_expect_result(doc, "length(strings[0])", "1")
+    compliance_expect_result(doc, "length(str)", "3")
+    compliance_expect_result(doc, "length(array)", "6")
+    compliance_expect_result(doc, "length(objects)", "2")
+    compliance_expect_error(doc, "length(`false`)", "invalid-type")
+    compliance_expect_error(doc, "length(foo)", "invalid-type")
+    compliance_expect_result(doc, "length(strings[0])", "1")
+    compliance_expect_result(doc, "max(numbers)", "5")
+    compliance_expect_result(doc, "max(decimals)", "1.2")
+    compliance_expect_result(doc, "max(strings)", "\"c\"")
+    compliance_expect_error(doc, "max(abc)", "invalid-type")
+    compliance_expect_error(doc, "max(array)", "invalid-type")
+    compliance_expect_result(doc, "max(decimals)", "1.2")
+    compliance_expect_result(doc, "max(empty_list)", "null")
+    compliance_expect_result(doc, "merge(`{}`)", "{}")
+    compliance_expect_result(doc, "merge(`{}`, `{}`)", "{}")
+    compliance_expect_result(doc, "merge(`{\"a\": 1}`, `{\"b\": 2}`)", "{\"a\":1,\"b\":2}")
+    compliance_expect_result(doc, "merge(`{\"a\": 1}`, `{\"a\": 2}`)", "{\"a\":2}")
+    compliance_expect_result(doc, "merge(`{\"a\": 1, \"b\": 2}`, `{\"a\": 2, \"c\": 3}`, `{\"d\": 4}`)", "{\"a\":2,\"b\":2,\"c\":3,\"d\":4}")
+    compliance_expect_result(doc, "min(numbers)", "-1")
+    compliance_expect_result(doc, "min(decimals)", "-1.5")
+    compliance_expect_error(doc, "min(abc)", "invalid-type")
+    compliance_expect_error(doc, "min(array)", "invalid-type")
+    compliance_expect_result(doc, "min(empty_list)", "null")
+    compliance_expect_result(doc, "min(decimals)", "-1.5")
+    compliance_expect_result(doc, "min(strings)", "\"a\"")
+    compliance_expect_result(doc, "type('abc')", "\"string\"")
+    compliance_expect_result(doc, "type(`1.0`)", "\"number\"")
+    compliance_expect_result(doc, "type(`2`)", "\"number\"")
+    compliance_expect_result(doc, "type(`true`)", "\"boolean\"")
+    compliance_expect_result(doc, "type(`false`)", "\"boolean\"")
+    compliance_expect_result(doc, "type(`null`)", "\"null\"")
+    compliance_expect_result(doc, "type(`[0]`)", "\"array\"")
+    compliance_expect_result(doc, "type(`{\"a\": \"b\"}`)", "\"object\"")
+    compliance_expect_result(doc, "type(@)", "\"object\"")
+    compliance_expect_result(doc, "sort(keys(objects))", "[\"bar\",\"foo\"]")
+    compliance_expect_error(doc, "keys(foo)", "invalid-type")
+    compliance_expect_error(doc, "keys(strings)", "invalid-type")
+    compliance_expect_error(doc, "keys(`false`)", "invalid-type")
+    compliance_expect_result(doc, "sort(values(objects))", "[\"bar\",\"baz\"]")
+    compliance_expect_result(doc, "keys(empty_hash)", "[]")
+    compliance_expect_error(doc, "values(foo)", "invalid-type")
+    compliance_expect_result(doc, "join(', ', strings)", "\"a, b, c\"")
+    compliance_expect_result(doc, "join(', ', strings)", "\"a, b, c\"")
+    compliance_expect_result(doc, "join(',', `[\"a\", \"b\"]`)", "\"a,b\"")
+    compliance_expect_error(doc, "join(',', `[\"a\", 0]`)", "invalid-type")
+    compliance_expect_error(doc, "join(', ', str)", "invalid-type")
+    compliance_expect_result(doc, "join('|', strings)", "\"a|b|c\"")
+    compliance_expect_error(doc, "join(`2`, strings)", "invalid-type")
+    compliance_expect_error(doc, "join('|', decimals)", "invalid-type")
+    compliance_expect_result(doc, "join('|', decimals[].to_string(@))", "\"1.01|1.2|-1.5\"")
+    compliance_expect_result(doc, "join('|', empty_list)", "\"\"")
+    compliance_expect_result(doc, "reverse(numbers)", "[5,4,3,-1]")
+    compliance_expect_result(doc, "reverse(array)", "[\"100\",\"a\",5,4,3,-1]")
+    compliance_expect_result(doc, "reverse(`[]`)", "[]")
+    compliance_expect_result(doc, "reverse('')", "\"\"")
+    compliance_expect_result(doc, "reverse('hello world')", "\"dlrow olleh\"")
+    compliance_expect_result(doc, "starts_with(str, 'S')", "true")
+    compliance_expect_result(doc, "starts_with(str, 'St')", "true")
+    compliance_expect_result(doc, "starts_with(str, 'Str')", "true")
+    compliance_expect_result(doc, "starts_with(str, 'String')", "false")
+    compliance_expect_error(doc, "starts_with(str, `0`)", "invalid-type")
+    compliance_expect_result(doc, "sum(numbers)", "11")
+    compliance_expect_result(doc, "sum(decimals)", "0.71")
+    compliance_expect_error(doc, "sum(array)", "invalid-type")
+    compliance_expect_result(doc, "sum(array[].to_number(@))", "111")
+    compliance_expect_result(doc, "sum(`[]`)", "0")
+    compliance_expect_result(doc, "to_array('foo')", "[\"foo\"]")
+    compliance_expect_result(doc, "to_array(`0`)", "[0]")
+    compliance_expect_result(doc, "to_array(objects)", "[{\"foo\":\"bar\",\"bar\":\"baz\"}]")
+    compliance_expect_result(doc, "to_array(`[1, 2, 3]`)", "[1,2,3]")
+    compliance_expect_result(doc, "to_array(false)", "[false]")
+    compliance_expect_result(doc, "to_string('foo')", "\"foo\"")
+    compliance_expect_result(doc, "to_string(`1.2`)", "\"1.2\"")
+    compliance_expect_result(doc, "to_string(`[0, 1]`)", "\"[0,1]\"")
+    compliance_expect_result(doc, "to_number('1.0')", "1")
+    compliance_expect_result(doc, "to_number('1e21')", "1e+21")
+    compliance_expect_result(doc, "to_number('1.1')", "1.1")
+    compliance_expect_result(doc, "to_number('4')", "4")
+    compliance_expect_result(doc, "to_number('notanumber')", "null")
+    compliance_expect_result(doc, "to_number(`false`)", "null")
+    compliance_expect_result(doc, "to_number(`null`)", "null")
+    compliance_expect_result(doc, "to_number(`[0]`)", "null")
+    compliance_expect_result(doc, "to_number(`{\"foo\": 0}`)", "null")
+    compliance_expect_error(doc, "\"to_string\"(`1.0`)", "syntax")
+    compliance_expect_result(doc, "sort(numbers)", "[-1,3,4,5]")
+    compliance_expect_result(doc, "sort(strings)", "[\"a\",\"b\",\"c\"]")
+    compliance_expect_result(doc, "sort(decimals)", "[-1.5,1.01,1.2]")
+    compliance_expect_error(doc, "sort(array)", "invalid-type")
+    compliance_expect_error(doc, "sort(abc)", "invalid-type")
+    compliance_expect_result(doc, "sort(empty_list)", "[]")
+    compliance_expect_error(doc, "sort(@)", "invalid-type")
+    compliance_expect_result(doc, "not_null(unknown_key, str)", "\"Str\"")
+    compliance_expect_result(doc, "not_null(unknown_key, foo.bar, empty_list, str)", "[]")
+    compliance_expect_result(doc, "not_null(unknown_key, null_key, empty_list, str)", "[]")
+    compliance_expect_result(doc, "not_null(all, expressions, are_null)", "null")
+    compliance_expect_error(doc, "not_null()", "invalid-arity")
+    compliance_expect_result(doc, "numbers[].to_string(@)", "[\"-1\",\"3\",\"4\",\"5\"]")
+    compliance_expect_result(doc, "array[].to_number(@)", "[-1,3,4,5,100]")
+}
+
+test "compliance: functions #1" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"b\":\"b\",\"a\":\"a\"},{\"c\":\"c\",\"b\":\"b\"},{\"d\":\"d\",\"c\":\"c\"},{\"e\":\"e\",\"d\":\"d\"},{\"f\":\"f\",\"e\":\"e\"}]}")?
+    compliance_expect_result(doc, "foo[].not_null(f, e, d, c, b, a)", "[\"b\",\"c\",\"d\",\"e\",\"f\"]")
+}
+
+test "compliance: functions #2" {
+    let doc: std.json.Value = std.json.Value.parse("{\"people\":[{\"age\":20,\"age_str\":\"20\",\"bool\":true,\"name\":\"a\",\"extra\":\"foo\"},{\"age\":40,\"age_str\":\"40\",\"bool\":false,\"name\":\"b\",\"extra\":\"bar\"},{\"age\":30,\"age_str\":\"30\",\"bool\":true,\"name\":\"c\"},{\"age\":50,\"age_str\":\"50\",\"bool\":false,\"name\":\"d\"},{\"age\":10,\"age_str\":\"10\",\"bool\":true,\"name\":3}]}")?
+    compliance_expect_result(doc, "sort_by(people, &age)", "[{\"age\":10,\"age_str\":\"10\",\"bool\":true,\"name\":3},{\"age\":20,\"age_str\":\"20\",\"bool\":true,\"name\":\"a\",\"extra\":\"foo\"},{\"age\":30,\"age_str\":\"30\",\"bool\":true,\"name\":\"c\"},{\"age\":40,\"age_str\":\"40\",\"bool\":false,\"name\":\"b\",\"extra\":\"bar\"},{\"age\":50,\"age_str\":\"50\",\"bool\":false,\"name\":\"d\"}]")
+    compliance_expect_result(doc, "sort_by(people, &age_str)", "[{\"age\":10,\"age_str\":\"10\",\"bool\":true,\"name\":3},{\"age\":20,\"age_str\":\"20\",\"bool\":true,\"name\":\"a\",\"extra\":\"foo\"},{\"age\":30,\"age_str\":\"30\",\"bool\":true,\"name\":\"c\"},{\"age\":40,\"age_str\":\"40\",\"bool\":false,\"name\":\"b\",\"extra\":\"bar\"},{\"age\":50,\"age_str\":\"50\",\"bool\":false,\"name\":\"d\"}]")
+    compliance_expect_result(doc, "sort_by(people, &to_number(age_str))", "[{\"age\":10,\"age_str\":\"10\",\"bool\":true,\"name\":3},{\"age\":20,\"age_str\":\"20\",\"bool\":true,\"name\":\"a\",\"extra\":\"foo\"},{\"age\":30,\"age_str\":\"30\",\"bool\":true,\"name\":\"c\"},{\"age\":40,\"age_str\":\"40\",\"bool\":false,\"name\":\"b\",\"extra\":\"bar\"},{\"age\":50,\"age_str\":\"50\",\"bool\":false,\"name\":\"d\"}]")
+    compliance_expect_result(doc, "sort_by(people, &age)[].name", "[3,\"a\",\"c\",\"b\",\"d\"]")
+    compliance_expect_error(doc, "sort_by(people, &extra)", "invalid-type")
+    compliance_expect_error(doc, "sort_by(people, &bool)", "invalid-type")
+    compliance_expect_error(doc, "sort_by(people, &name)", "invalid-type")
+    compliance_expect_error(doc, "sort_by(people, name)", "invalid-type")
+    compliance_expect_result(doc, "sort_by(people, &age)[].extra", "[\"foo\",\"bar\"]")
+    compliance_expect_result(doc, "sort_by(`[]`, &age)", "[]")
+    compliance_expect_result(doc, "max_by(people, &age)", "{\"age\":50,\"age_str\":\"50\",\"bool\":false,\"name\":\"d\"}")
+    compliance_expect_result(doc, "max_by(people, &age_str)", "{\"age\":50,\"age_str\":\"50\",\"bool\":false,\"name\":\"d\"}")
+    compliance_expect_error(doc, "max_by(people, &bool)", "invalid-type")
+    compliance_expect_error(doc, "max_by(people, &extra)", "invalid-type")
+    compliance_expect_result(doc, "max_by(people, &to_number(age_str))", "{\"age\":50,\"age_str\":\"50\",\"bool\":false,\"name\":\"d\"}")
+    compliance_expect_result(doc, "max_by(`[]`, &age)", "null")
+    compliance_expect_result(doc, "min_by(people, &age)", "{\"age\":10,\"age_str\":\"10\",\"bool\":true,\"name\":3}")
+    compliance_expect_result(doc, "min_by(people, &age_str)", "{\"age\":10,\"age_str\":\"10\",\"bool\":true,\"name\":3}")
+    compliance_expect_error(doc, "min_by(people, &bool)", "invalid-type")
+    compliance_expect_error(doc, "min_by(people, &extra)", "invalid-type")
+    compliance_expect_result(doc, "min_by(people, &to_number(age_str))", "{\"age\":10,\"age_str\":\"10\",\"bool\":true,\"name\":3}")
+    compliance_expect_result(doc, "min_by(`[]`, &age)", "null")
+}
+
+test "compliance: functions #3" {
+    let doc: std.json.Value = std.json.Value.parse("{\"people\":[{\"age\":10,\"order\":\"1\"},{\"age\":10,\"order\":\"2\"},{\"age\":10,\"order\":\"3\"},{\"age\":10,\"order\":\"4\"},{\"age\":10,\"order\":\"5\"},{\"age\":10,\"order\":\"6\"},{\"age\":10,\"order\":\"7\"},{\"age\":10,\"order\":\"8\"},{\"age\":10,\"order\":\"9\"},{\"age\":10,\"order\":\"10\"},{\"age\":10,\"order\":\"11\"}]}")?
+    compliance_expect_result(doc, "sort_by(people, &age)", "[{\"age\":10,\"order\":\"1\"},{\"age\":10,\"order\":\"2\"},{\"age\":10,\"order\":\"3\"},{\"age\":10,\"order\":\"4\"},{\"age\":10,\"order\":\"5\"},{\"age\":10,\"order\":\"6\"},{\"age\":10,\"order\":\"7\"},{\"age\":10,\"order\":\"8\"},{\"age\":10,\"order\":\"9\"},{\"age\":10,\"order\":\"10\"},{\"age\":10,\"order\":\"11\"}]")
+}
+
+test "compliance: functions #4" {
+    let doc: std.json.Value = std.json.Value.parse("{\"people\":[{\"a\":10,\"b\":1,\"c\":\"z\"},{\"a\":10,\"b\":2,\"c\":null},{\"a\":10,\"b\":3},{\"a\":10,\"b\":4,\"c\":\"z\"},{\"a\":10,\"b\":5,\"c\":null},{\"a\":10,\"b\":6},{\"a\":10,\"b\":7,\"c\":\"z\"},{\"a\":10,\"b\":8,\"c\":null},{\"a\":10,\"b\":9}],\"empty\":[]}")?
+    compliance_expect_result(doc, "map(&a, people)", "[10,10,10,10,10,10,10,10,10]")
+    compliance_expect_result(doc, "map(&c, people)", "[\"z\",null,null,\"z\",null,null,\"z\",null,null]")
+    compliance_expect_error(doc, "map(&a, badkey)", "invalid-type")
+    compliance_expect_result(doc, "map(&foo, empty)", "[]")
+}
+
+test "compliance: functions #5" {
+    let doc: std.json.Value = std.json.Value.parse("{\"array\":[{\"foo\":{\"bar\":\"yes1\"}},{\"foo\":{\"bar\":\"yes2\"}},{\"foo1\":{\"bar\":\"no\"}}]}")?
+    compliance_expect_result(doc, "map(&foo.bar, array)", "[\"yes1\",\"yes2\",null]")
+    compliance_expect_result(doc, "map(&foo1.bar, array)", "[null,null,\"no\"]")
+    compliance_expect_result(doc, "map(&foo.bar.baz, array)", "[null,null,null]")
+}
+
+test "compliance: functions #6" {
+    let doc: std.json.Value = std.json.Value.parse("{\"array\":[[1,2,3,[4]],[5,6,7,[8,9]]]}")?
+    compliance_expect_result(doc, "map(&[], array)", "[[1,2,3,4],[5,6,7,8,9]]")
+}
+
+test "compliance: syntax #0" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_result(doc, "foo.bar", "null")
+    compliance_expect_error(doc, "foo.1", "syntax")
+    compliance_expect_error(doc, "foo.-11", "syntax")
+    compliance_expect_error(doc, "foo.", "syntax")
+    compliance_expect_error(doc, ".foo", "syntax")
+    compliance_expect_error(doc, "foo..bar", "syntax")
+    compliance_expect_error(doc, "foo.bar.", "syntax")
+    compliance_expect_error(doc, "foo[.]", "syntax")
+}
+
+test "compliance: syntax #1" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_error(doc, ".", "syntax")
+    compliance_expect_error(doc, ":", "syntax")
+    compliance_expect_error(doc, ",", "syntax")
+    compliance_expect_error(doc, "]", "syntax")
+    compliance_expect_error(doc, "[", "syntax")
+    compliance_expect_error(doc, "}", "syntax")
+    compliance_expect_error(doc, "{", "syntax")
+    compliance_expect_error(doc, ")", "syntax")
+    compliance_expect_error(doc, "(", "syntax")
+    compliance_expect_error(doc, "((&", "syntax")
+    compliance_expect_error(doc, "a[", "syntax")
+    compliance_expect_error(doc, "a]", "syntax")
+    compliance_expect_error(doc, "a][", "syntax")
+    compliance_expect_error(doc, "!", "syntax")
+}
+
+test "compliance: syntax #2" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_error(doc, "![!(!", "syntax")
+}
+
+test "compliance: syntax #3" {
+    let doc: std.json.Value = std.json.Value.parse("{}")?
+    compliance_expect_error(doc, "(@", "syntax")
+}
+
+test "compliance: syntax #4" {
+    let doc: std.json.Value = std.json.Value.parse("{}")?
+    compliance_expect_error(doc, "@(foo)", "syntax")
+    compliance_expect_error(doc, "\"foo\"(bar)", "syntax")
+}
+
+test "compliance: syntax #5" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_result(doc, "*", "[\"object\"]")
+    compliance_expect_result(doc, "*.*", "[]")
+    compliance_expect_result(doc, "*.foo", "[]")
+    compliance_expect_result(doc, "*[0]", "[]")
+    compliance_expect_error(doc, ".*", "syntax")
+    compliance_expect_error(doc, "*foo", "syntax")
+    compliance_expect_error(doc, "*0", "syntax")
+    compliance_expect_error(doc, "foo[*]bar", "syntax")
+    compliance_expect_error(doc, "foo[*]*", "syntax")
+}
+
+test "compliance: syntax #6" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_result(doc, "[]", "null")
+}
+
+test "compliance: syntax #7" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_result(doc, "[0]", "null")
+    compliance_expect_result(doc, "[*]", "null")
+    compliance_expect_error(doc, "*.[0]", "syntax")
+    compliance_expect_result(doc, "*.[\"0\"]", "[[null]]")
+    compliance_expect_result(doc, "[*].bar", "null")
+    compliance_expect_result(doc, "[*][0]", "null")
+    compliance_expect_error(doc, "foo[#]", "syntax")
+    compliance_expect_error(doc, "led[*", "syntax")
+}
+
+test "compliance: syntax #8" {
+    let doc: std.json.Value = std.json.Value.parse("{}")?
+    compliance_expect_error(doc, "[:@]", "syntax")
+    compliance_expect_error(doc, "[:::]", "syntax")
+    compliance_expect_error(doc, "[:@:]", "syntax")
+    compliance_expect_error(doc, "[:1@]", "syntax")
+}
+
+test "compliance: syntax #9" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_result(doc, "foo[0]", "null")
+    compliance_expect_error(doc, "foo[0, 1]", "syntax")
+    compliance_expect_error(doc, "foo.[0]", "syntax")
+    compliance_expect_result(doc, "foo.[*]", "null")
+    compliance_expect_error(doc, "foo[0, ]", "syntax")
+    compliance_expect_error(doc, "foo[0,", "syntax")
+    compliance_expect_error(doc, "foo.[a", "syntax")
+    compliance_expect_error(doc, "foo[0,, 1]", "syntax")
+    compliance_expect_error(doc, "foo[abc]", "syntax")
+    compliance_expect_error(doc, "foo[abc, def]", "syntax")
+    compliance_expect_error(doc, "foo[abc, 1]", "syntax")
+    compliance_expect_error(doc, "foo[abc, ]", "syntax")
+    compliance_expect_result(doc, "foo.[abc]", "null")
+    compliance_expect_result(doc, "foo.[abc, def]", "null")
+    compliance_expect_error(doc, "foo.[abc, 1]", "syntax")
+    compliance_expect_error(doc, "foo.[abc, ]", "syntax")
+    compliance_expect_error(doc, "foo.[abc,, def]", "syntax")
+    compliance_expect_error(doc, "foo.[0, 1]", "syntax")
+}
+
+test "compliance: syntax #10" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_error(doc, "a{}", "syntax")
+    compliance_expect_error(doc, "a{", "syntax")
+    compliance_expect_error(doc, "a{foo}", "syntax")
+    compliance_expect_error(doc, "a{foo:", "syntax")
+    compliance_expect_error(doc, "a{foo: 0", "syntax")
+    compliance_expect_error(doc, "a{foo:}", "syntax")
+    compliance_expect_error(doc, "a{foo: 0, ", "syntax")
+    compliance_expect_error(doc, "a{foo: ,}", "syntax")
+    compliance_expect_error(doc, "a{foo: bar}", "syntax")
+    compliance_expect_error(doc, "a{foo: 0}", "syntax")
+    compliance_expect_error(doc, "a.{}", "syntax")
+    compliance_expect_error(doc, "a.{foo}", "syntax")
+    compliance_expect_result(doc, "a.{foo: bar}", "null")
+    compliance_expect_result(doc, "a.{foo: bar, baz: bam}", "null")
+    compliance_expect_error(doc, "a.{foo: bar, }", "syntax")
+    compliance_expect_error(doc, "a.{foo: bar, baz}", "syntax")
+    compliance_expect_error(doc, "a.{foo: bar, baz:}", "syntax")
+    compliance_expect_error(doc, "a.{foo: bar, baz: bam, }", "syntax")
+    compliance_expect_result(doc, "{\"\\\\\":{\" \":*}}", "{\"\\\\\":{\" \":[\"object\"]}}")
+    compliance_expect_error(doc, "{a: @", "syntax")
+}
+
+test "compliance: syntax #11" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_result(doc, "foo || bar", "null")
+    compliance_expect_error(doc, "foo ||", "syntax")
+    compliance_expect_error(doc, "foo.|| bar", "syntax")
+    compliance_expect_error(doc, " || foo", "syntax")
+    compliance_expect_error(doc, "foo || || foo", "syntax")
+    compliance_expect_result(doc, "foo.[a || b]", "null")
+    compliance_expect_error(doc, "foo.[a ||]", "syntax")
+    compliance_expect_error(doc, "\"foo", "syntax")
+}
+
+test "compliance: syntax #12" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_result(doc, "foo[?bar==`\"baz\"`]", "null")
+    compliance_expect_result(doc, "foo[? bar == `\"baz\"` ]", "null")
+    compliance_expect_error(doc, "foo[ ?bar==`\"baz\"`]", "syntax")
+    compliance_expect_error(doc, "foo[?bar==]", "syntax")
+    compliance_expect_error(doc, "foo[?==]", "syntax")
+    compliance_expect_error(doc, "foo[?==bar]", "syntax")
+    compliance_expect_error(doc, "foo[?bar==baz?]", "syntax")
+    compliance_expect_result(doc, "foo[?a.b.c==d.e.f]", "null")
+    compliance_expect_result(doc, "foo[?bar==`[0, 1, 2]`]", "null")
+    compliance_expect_result(doc, "foo[?bar==`[\"a\", \"b\", \"c\"]`]", "null")
+    compliance_expect_error(doc, "foo[?bar==`[\"foo`bar\"]`]", "syntax")
+    compliance_expect_result(doc, "foo[?bar==`[\"foo\\`bar\"]`]", "null")
+    compliance_expect_error(doc, "foo[?bar<>baz]", "syntax")
+    compliance_expect_error(doc, "foo[?bar^baz]", "syntax")
+    compliance_expect_error(doc, "foo[bar==baz]", "syntax")
+    compliance_expect_result(doc, "[?\"\\\\\">`\"foo\"`]", "null")
+    compliance_expect_result(doc, "[?\"\\\\\" > `\"foo\"`]", "null")
+}
+
+test "compliance: syntax #13" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_error(doc, "bar.`\"anything\"`", "syntax")
+    compliance_expect_error(doc, "bar.baz.noexists.`\"literal\"`", "syntax")
+    compliance_expect_error(doc, "foo[*].`\"literal\"`", "syntax")
+    compliance_expect_error(doc, "foo[*].name.`\"literal\"`", "syntax")
+    compliance_expect_error(doc, "foo[].name.`\"literal\"`", "syntax")
+    compliance_expect_error(doc, "foo[].name.`\"literal\"`.`\"subliteral\"`", "syntax")
+    compliance_expect_error(doc, "foo[*].name.noexist.`\"literal\"`", "syntax")
+    compliance_expect_error(doc, "foo[].name.noexist.`\"literal\"`", "syntax")
+    compliance_expect_error(doc, "twolen[*].`\"foo\"`", "syntax")
+    compliance_expect_error(doc, "twolen[*].threelen[*].`\"bar\"`", "syntax")
+    compliance_expect_error(doc, "twolen[].threelen[].`\"bar\"`", "syntax")
+    compliance_expect_error(doc, "foo[? @ | @", "syntax")
+}
+
+test "compliance: syntax #14" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_result(doc, "foo", "null")
+    compliance_expect_result(doc, "\"foo\"", "null")
+    compliance_expect_result(doc, "\"\\\\\"", "null")
+    compliance_expect_error(doc, "\"\\u\"", "syntax")
+}
+
+test "compliance: syntax #15" {
+    let doc: std.json.Value = std.json.Value.parse("[]")?
+    compliance_expect_result(doc, "*||*|*|*", "null")
+    compliance_expect_result(doc, "*[]||[*]", "[]")
+    compliance_expect_result(doc, "[*.*]", "[null]")
+}

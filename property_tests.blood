@@ -1,0 +1,155 @@
+/// Property-based tests using `std.Tape` for parser totality, slice invariants,
+/// sort/sort_by stability & idempotence, reverse involution, boolean/not_null laws,
+/// and semantic `json_equal` axioms.
+namespace jmespath
+
+test "prop: parser never traps on arbitrary ASCII token soup" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: [u8] = "abc0129.-_[]{}()|*?!&@:,\"'`\\ \t\n=<>"
+    let len: u64 = t.uint_span(0u64, 48u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        let idx: u64 = t.pick(alphabet.len())
+        buf.push_byte(alphabet[idx])
+    }
+    let expr_str: str = buf.to_str()?
+    let doc: std.json.Value = std.json.Value.parse("{\"a\":[1,2,3],\"b\":{\"c\":true}}")?
+    match try compile(expr_str) {
+        .Ok(compiled) => {
+            // Evaluation must either return a Value or a structured JmespathError, never trap.
+            let _ = try compiled.search(doc)
+        },
+        .Err(e) => {
+            assert e.is_syntax()
+            assert e.format().len() > 0u64
+        },
+    }
+}
+
+test "prop: reverse is an involution on arrays and strings" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.uint_span(0u64, 24u64)
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for _ in 0u64..n {
+        let v: i64 = t.int_span(-1000i64, 1000i64)
+        items.push(std.json.Value.from_i64(v))
+    }
+    let arr: std.json.Value = .List { items: move items }
+    let rev2: std.json.Value = search("reverse(reverse(@))", arr)?
+    assert json_equal(rev2, arr)
+
+    // Also matches slice `[::-1]` on arrays
+    let rev1: std.json.Value = search("reverse(@)", arr)?
+    let sliced: std.json.Value = search("[::-1]", arr)?
+    assert json_equal(rev1, sliced)
+
+    // String reverse involution (ASCII + multi-byte Unicode)
+    let pool: [str] = ["a", "z", "0", "✓", "𝄞", "é", " "]
+    let slen: u64 = t.uint_span(0u64, 16u64)
+    let s: str = ""
+    for _ in 0u64..slen {
+        s.push(pool[t.pick(pool.len())])
+    }
+    let sval: std.json.Value = .Str { value: s.clone() }
+    assert json_equal(search("reverse(reverse(@))", sval)?, sval)
+    assert json_equal(search("length(reverse(@))", sval)?, search("length(@)", sval)?)
+}
+
+test "prop: sort is idempotent, length-preserving, and bounds match min/max" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.uint_span(0u64, 30u64)
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for _ in 0u64..n {
+        let v: i64 = t.int_span(-500i64, 500i64)
+        items.push(std.json.Value.from_i64(v))
+    }
+    let arr: std.json.Value = .List { items: move items }
+    let sorted: std.json.Value = search("sort(@)", arr)?
+    let sorted2: std.json.Value = search("sort(sort(@))", arr)?
+    assert json_equal(sorted, sorted2)
+    assert json_equal(search("length(sort(@))", arr)?, std.json.Value.from_u64(n))
+
+    if n == 0u64 {
+        assert json_equal(search("min(@)", arr)?, .Null)
+        assert json_equal(search("max(@)", arr)?, .Null)
+    } else {
+        assert json_equal(search("min(@)", arr)?, search("sort(@)[0]", arr)?)
+        assert json_equal(search("max(@)", arr)?, search("sort(@)[-1]", arr)?)
+    }
+}
+
+test "prop: sort_by preserves relative order of ties (stability)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.uint_span(0u64, 24u64)
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0u64..n {
+        let key: i64 = t.int_span(0i64, 4i64)
+        let acc: ObjectAcc = ObjectAcc.new()
+        acc.set("k", std.json.Value.from_i64(key))
+        acc.set("seq", std.json.Value.from_u64(i))
+        items.push(acc.finish())
+    }
+    let arr: std.json.Value = .List { items: move items }
+    let sorted: std.json.Value = search("sort_by(@, &k)", arr)?
+    match sorted {
+        .List { items: out } => {
+            assert out.len() == n
+            for i in 1u64..out.len() {
+                let prev_k: i64 = out.get(i - 1u64).get("k")?.as_i64() ?? 0i64
+                let cur_k: i64 = out.get(i).get("k")?.as_i64() ?? 0i64
+                let prev_s: u64 = out.get(i - 1u64).get("seq")?.as_u64() ?? 0u64
+                let cur_s: u64 = out.get(i).get("seq")?.as_u64() ?? 0u64
+                assert prev_k <= cur_k
+                if prev_k == cur_k {
+                    assert prev_s < cur_s
+                }
+            }
+        },
+        _ => std.r#test.fail_msg("sort_by did not return array"),
+    }
+}
+
+test "prop: slice step/bounds never trap and [:] is identity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.uint_span(0u64, 20u64)
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0u64..n {
+        items.push(std.json.Value.from_u64(i))
+    }
+    let arr: std.json.Value = .List { items: move items }
+    assert json_equal(search("[:]", arr)?, arr)
+
+    let s: i64 = t.int_span(-25i64, 25i64)
+    let e: i64 = t.int_span(-25i64, 25i64)
+    let raw_step: i64 = t.int_span(-5i64, 5i64)
+    let step: i64 = if raw_step == 0i64 { 1i64 } else { raw_step }
+    let expr: str = "[${s}:${e}:${step}]"
+    let sliced: std.json.Value = search(expr, arr)?
+    match sliced {
+        .List { items: out } => assert out.len() <= n,
+        _ => std.r#test.fail_msg("slice on array must return array"),
+    }
+}
+
+test "prop: json_equal is reflexive, symmetric, and key-order independent" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.uint_span(0u64, 25u64)
+    let a: ObjectAcc = ObjectAcc.new()
+    let b: ObjectAcc = ObjectAcc.new()
+    let vals: Vec<i64> = Vec.with_capacity<i64>(n)
+    for i in 0u64..n {
+        let v: i64 = t.int_span(-100i64, 100i64)
+        vals.push(v)
+        a.set("key_${i}", std.json.Value.from_i64(v))
+    }
+    let k: u64 = n
+    while k > 0u64 {
+        k -= 1u64
+        b.set("key_${k}", std.json.Value.from_i64(vals[k]))
+    }
+    let oa: std.json.Value = a.finish()
+    let ob: std.json.Value = b.finish()
+    assert json_equal(oa, oa)
+    assert json_equal(oa, ob)
+    assert json_equal(ob, oa)
+}

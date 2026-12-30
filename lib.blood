@@ -1,0 +1,127 @@
+/// Pure Blood implementation of the JMESPath query language for JSON.
+///
+/// Zero capabilities (`caps: []`), `0 unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+namespace jmespath
+
+/// Compiles a JMESPath expression string into a reusable `Expression` (`max_depth = 128`).
+pub fn compile(expr: str) -> Expression fails { JmespathError } {
+    compile_with_options(expr, EvalOptions.default())?
+}
+
+/// Compiles a JMESPath expression string with custom `EvalOptions` (e.g. `max_depth`).
+pub fn compile_with_options(expr: str, options: EvalOptions) -> Expression fails { JmespathError } {
+    let ast: Ast = parse_with_depth(expr, options.max_depth)?
+    Expression {
+        source: expr.clone(),
+        ast: move ast,
+    }
+}
+
+/// Zero-copy borrowed lookup when `e` is a pure view path (`a.b.c`, `[0]`, `@`, literal, or
+/// subexpression/pipe chain of them). Returns `.Some(view)` when the matched node exists in `data`
+/// or `e`'s literal pool, or `.None` if the result is `null` or requires owned materialization
+/// (use `Expression.is_view_only()` to check statically).
+pub fn Expression.search_view(e: Expression, data: std.json.Value) -> Option<view std.json.Value> from { e, data } {
+    if is_view_path(e.ast, e.ast.root) {
+        eval_view_path(e.ast, e.ast.root, data)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` if `e` is a pure view-navigating path that `search_view` resolves with zero clones.
+pub fn Expression.is_view_only(e: Expression) -> bool {
+    is_view_path(e.ast, e.ast.root)
+}
+
+/// Evaluates `e` against `data` using all 26 built-in JMESPath functions and returns an owned
+/// `std.json.Value`. Pure path prefixes and filter predicates borrow directly from `data` without
+/// cloning intermediate subtrees.
+pub fn Expression.search(e: Expression, data: std.json.Value) -> std.json.Value fails { JmespathError } {
+    e.search_with_options(data, EvalOptions.default())?
+}
+
+/// Evaluates `e` against `data` with custom `EvalOptions`.
+pub fn Expression.search_with_options(
+    e: Expression,
+    data: std.json.Value,
+    options: EvalOptions,
+) -> std.json.Value fails { JmespathError } {
+    provide { NoCustomFunctions } {
+        e.search_with_custom_options(data, options)?
+    }
+}
+
+/// Evaluates `e` against `data` with both built-in functions and a caller-provided
+/// `CustomFunctions` service layer.
+pub fn Expression.search_with_custom(
+    e: Expression,
+    data: std.json.Value,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    e.search_with_custom_options(data, EvalOptions.default())?
+}
+
+/// Evaluates `e` against `data` with custom functions and custom `EvalOptions`.
+pub fn Expression.search_with_custom_options(
+    e: Expression,
+    data: std.json.Value,
+    options: EvalOptions,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    if is_view_path(e.ast, e.ast.root) {
+        return match eval_view_path(e.ast, e.ast.root, data) {
+            .Some(v) => v.to_owned(),
+            .None => .Null,
+        }
+    }
+    eval_owned(e.source, e.ast, e.ast.root, data, 0u64, options.max_depth)?
+}
+
+/// Evaluates `e` against a raw RFC 8259 JSON string `json_str`.
+pub fn Expression.search_json(e: Expression, json_str: str) -> std.json.Value fails { JmespathError } {
+    let doc: std.json.Value = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail JmespathError.runtime(e.source, 0u64, .InvalidJson { at, message: "expected ${expected}" })
+        },
+    }
+    e.search(doc)?
+}
+
+/// One-shot convenience: compiles `expr` and evaluates it against `data`.
+pub fn search(expr: str, data: std.json.Value) -> std.json.Value fails { JmespathError } {
+    let compiled: Expression = compile(expr)?
+    compiled.search(data)?
+}
+
+/// One-shot convenience: compiles `expr` and evaluates it against `data` with `CustomFunctions`.
+pub fn search_with_custom(
+    expr: str,
+    data: std.json.Value,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    let compiled: Expression = compile(expr)?
+    compiled.search_with_custom(data)?
+}
+
+/// One-shot convenience: compiles `expr`, parses `json_str`, and evaluates `expr` against it.
+pub fn search_json(expr: str, json_str: str) -> std.json.Value fails { JmespathError } {
+    let compiled: Expression = compile(expr)?
+    compiled.search_json(json_str)?
+}
+
+/// One-shot convenience: compiles `expr`, parses `json_str`, and evaluates with `CustomFunctions`.
+pub fn search_json_with_custom(
+    expr: str,
+    json_str: str,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    let compiled: Expression = compile(expr)?
+    let doc: std.json.Value = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail JmespathError.runtime(expr, 0u64, .InvalidJson { at, message: "expected ${expected}" })
+        },
+    }
+    compiled.search_with_custom(doc)?
+}

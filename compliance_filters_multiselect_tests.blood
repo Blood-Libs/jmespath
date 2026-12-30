@@ -1,0 +1,501 @@
+/// Official JMESPath compliance suite: filters, multiselect, identifiers.
+namespace jmespath
+
+test "compliance: filters #0" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"name\":\"a\"},{\"name\":\"b\"}]}")?
+    compliance_expect_result(doc, "foo[?name == 'a']", "[{\"name\":\"a\"}]")
+}
+
+test "compliance: filters #1" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[0,1],\"bar\":[2,3]}")?
+    compliance_expect_result(doc, "*[?[0] == `0`]", "[[],[]]")
+}
+
+test "compliance: filters #2" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"first\":\"foo\",\"last\":\"bar\"},{\"first\":\"foo\",\"last\":\"foo\"},{\"first\":\"foo\",\"last\":\"baz\"}]}")?
+    compliance_expect_result(doc, "foo[?first == last]", "[{\"first\":\"foo\",\"last\":\"foo\"}]")
+    compliance_expect_result(doc, "foo[?first == last].first", "[\"foo\"]")
+}
+
+test "compliance: filters #3" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"age\":20},{\"age\":25},{\"age\":30}]}")?
+    compliance_expect_result(doc, "foo[?age > `25`]", "[{\"age\":30}]")
+    compliance_expect_result(doc, "foo[?age >= `25`]", "[{\"age\":25},{\"age\":30}]")
+    compliance_expect_result(doc, "foo[?age > `30`]", "[]")
+    compliance_expect_result(doc, "foo[?age < `25`]", "[{\"age\":20}]")
+    compliance_expect_result(doc, "foo[?age <= `25`]", "[{\"age\":20},{\"age\":25}]")
+    compliance_expect_result(doc, "foo[?age < `20`]", "[]")
+    compliance_expect_result(doc, "foo[?age == `20`]", "[{\"age\":20}]")
+    compliance_expect_result(doc, "foo[?age != `20`]", "[{\"age\":25},{\"age\":30}]")
+}
+
+test "compliance: filters #4" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"top\":{\"name\":\"a\"}},{\"top\":{\"name\":\"b\"}}]}")?
+    compliance_expect_result(doc, "foo[?top.name == 'a']", "[{\"top\":{\"name\":\"a\"}}]")
+}
+
+test "compliance: filters #5" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"top\":{\"first\":\"foo\",\"last\":\"bar\"}},{\"top\":{\"first\":\"foo\",\"last\":\"foo\"}},{\"top\":{\"first\":\"foo\",\"last\":\"baz\"}}]}")?
+    compliance_expect_result(doc, "foo[?top.first == top.last]", "[{\"top\":{\"first\":\"foo\",\"last\":\"foo\"}}]")
+    compliance_expect_result(doc, "foo[?top == `{\"first\": \"foo\", \"last\": \"bar\"}`]", "[{\"top\":{\"first\":\"foo\",\"last\":\"bar\"}}]")
+}
+
+test "compliance: filters #6" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"key\":true},{\"key\":false},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]},{\"key\":{\"a\":2}}]}")?
+    compliance_expect_result(doc, "foo[?key == `true`]", "[{\"key\":true}]")
+    compliance_expect_result(doc, "foo[?key == `false`]", "[{\"key\":false}]")
+    compliance_expect_result(doc, "foo[?key == `0`]", "[{\"key\":0}]")
+    compliance_expect_result(doc, "foo[?key == `1`]", "[{\"key\":1}]")
+    compliance_expect_result(doc, "foo[?key == `[0]`]", "[{\"key\":[0]}]")
+    compliance_expect_result(doc, "foo[?key == `{\"bar\": [0]}`]", "[{\"key\":{\"bar\":[0]}}]")
+    compliance_expect_result(doc, "foo[?key == `null`]", "[{\"key\":null}]")
+    compliance_expect_result(doc, "foo[?key == `[1]`]", "[{\"key\":[1]}]")
+    compliance_expect_result(doc, "foo[?key == `{\"a\":2}`]", "[{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?`true` == key]", "[{\"key\":true}]")
+    compliance_expect_result(doc, "foo[?`false` == key]", "[{\"key\":false}]")
+    compliance_expect_result(doc, "foo[?`0` == key]", "[{\"key\":0}]")
+    compliance_expect_result(doc, "foo[?`1` == key]", "[{\"key\":1}]")
+    compliance_expect_result(doc, "foo[?`[0]` == key]", "[{\"key\":[0]}]")
+    compliance_expect_result(doc, "foo[?`{\"bar\": [0]}` == key]", "[{\"key\":{\"bar\":[0]}}]")
+    compliance_expect_result(doc, "foo[?`null` == key]", "[{\"key\":null}]")
+    compliance_expect_result(doc, "foo[?`[1]` == key]", "[{\"key\":[1]}]")
+    compliance_expect_result(doc, "foo[?`{\"a\":2}` == key]", "[{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?key != `true`]", "[{\"key\":false},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?key != `false`]", "[{\"key\":true},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?key != `0`]", "[{\"key\":true},{\"key\":false},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?key != `1`]", "[{\"key\":true},{\"key\":false},{\"key\":0},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?key != `null`]", "[{\"key\":true},{\"key\":false},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?key != `[1]`]", "[{\"key\":true},{\"key\":false},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?key != `{\"a\":2}`]", "[{\"key\":true},{\"key\":false},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]}]")
+    compliance_expect_result(doc, "foo[?`true` != key]", "[{\"key\":false},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?`false` != key]", "[{\"key\":true},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?`0` != key]", "[{\"key\":true},{\"key\":false},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?`1` != key]", "[{\"key\":true},{\"key\":false},{\"key\":0},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?`null` != key]", "[{\"key\":true},{\"key\":false},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":[1]},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?`[1]` != key]", "[{\"key\":true},{\"key\":false},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":{\"a\":2}}]")
+    compliance_expect_result(doc, "foo[?`{\"a\":2}` != key]", "[{\"key\":true},{\"key\":false},{\"key\":0},{\"key\":1},{\"key\":[0]},{\"key\":{\"bar\":[0]}},{\"key\":null},{\"key\":[1]}]")
+}
+
+test "compliance: filters #7" {
+    let doc: std.json.Value = std.json.Value.parse("{\"reservations\":[{\"instances\":[{\"foo\":1,\"bar\":2},{\"foo\":1,\"bar\":3},{\"foo\":1,\"bar\":2},{\"foo\":2,\"bar\":1}]}]}")?
+    compliance_expect_result(doc, "reservations[].instances[?bar==`1`]", "[[{\"foo\":2,\"bar\":1}]]")
+    compliance_expect_result(doc, "reservations[*].instances[?bar==`1`]", "[[{\"foo\":2,\"bar\":1}]]")
+    compliance_expect_result(doc, "reservations[].instances[?bar==`1`][]", "[{\"foo\":2,\"bar\":1}]")
+}
+
+test "compliance: filters #8" {
+    let doc: std.json.Value = std.json.Value.parse("{\"baz\":\"other\",\"foo\":[{\"bar\":1},{\"bar\":2},{\"bar\":3},{\"bar\":4},{\"bar\":1,\"baz\":2}]}")?
+    compliance_expect_result(doc, "foo[?bar==`1`].bar[0]", "[]")
+}
+
+test "compliance: filters #9" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"a\":1,\"b\":{\"c\":\"x\"}},{\"a\":1,\"b\":{\"c\":\"y\"}},{\"a\":1,\"b\":{\"c\":\"z\"}},{\"a\":2,\"b\":{\"c\":\"z\"}},{\"a\":1,\"baz\":2}]}")?
+    compliance_expect_result(doc, "foo[?a==`1`].b.c", "[\"x\",\"y\",\"z\"]")
+}
+
+test "compliance: filters #10" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"name\":\"a\"},{\"name\":\"b\"},{\"name\":\"c\"}]}")?
+    compliance_expect_result(doc, "foo[?name == 'a' || name == 'b']", "[{\"name\":\"a\"},{\"name\":\"b\"}]")
+    compliance_expect_result(doc, "foo[?name == 'a' || name == 'e']", "[{\"name\":\"a\"}]")
+    compliance_expect_result(doc, "foo[?name == 'a' || name == 'b' || name == 'c']", "[{\"name\":\"a\"},{\"name\":\"b\"},{\"name\":\"c\"}]")
+}
+
+test "compliance: filters #11" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"a\":1,\"b\":2},{\"a\":1,\"b\":3}]}")?
+    compliance_expect_result(doc, "foo[?a == `1` && b == `2`]", "[{\"a\":1,\"b\":2}]")
+    compliance_expect_result(doc, "foo[?a == `1` && b == `4`]", "[]")
+}
+
+test "compliance: filters #12" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"a\":1,\"b\":2,\"c\":3},{\"a\":3,\"b\":4}]}")?
+    compliance_expect_result(doc, "foo[?c == `3` || a == `1` && b == `4`]", "[{\"a\":1,\"b\":2,\"c\":3}]")
+    compliance_expect_result(doc, "foo[?b == `2` || a == `3` && b == `4`]", "[{\"a\":1,\"b\":2,\"c\":3},{\"a\":3,\"b\":4}]")
+    compliance_expect_result(doc, "foo[?a == `3` && b == `4` || b == `2`]", "[{\"a\":1,\"b\":2,\"c\":3},{\"a\":3,\"b\":4}]")
+    compliance_expect_result(doc, "foo[?(a == `3` && b == `4`) || b == `2`]", "[{\"a\":1,\"b\":2,\"c\":3},{\"a\":3,\"b\":4}]")
+    compliance_expect_result(doc, "foo[?((a == `3` && b == `4`)) || b == `2`]", "[{\"a\":1,\"b\":2,\"c\":3},{\"a\":3,\"b\":4}]")
+    compliance_expect_result(doc, "foo[?a == `3` && (b == `4` || b == `2`)]", "[{\"a\":3,\"b\":4}]")
+    compliance_expect_result(doc, "foo[?a == `3` && ((b == `4` || b == `2`))]", "[{\"a\":3,\"b\":4}]")
+}
+
+test "compliance: filters #13" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"a\":1,\"b\":2,\"c\":3},{\"a\":3,\"b\":4}]}")?
+    compliance_expect_result(doc, "foo[?a == `1` || b ==`2` && c == `5`]", "[{\"a\":1,\"b\":2,\"c\":3}]")
+    compliance_expect_result(doc, "foo[?(a == `1` || b ==`2`) && c == `5`]", "[]")
+    compliance_expect_result(doc, "foo[?!(a == `1` || b ==`2`)]", "[{\"a\":3,\"b\":4}]")
+}
+
+test "compliance: filters #14" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"key\":true},{\"key\":false},{\"key\":[]},{\"key\":{}},{\"key\":[0]},{\"key\":{\"a\":\"b\"}},{\"key\":0},{\"key\":1},{\"key\":null},{\"notkey\":true}]}")?
+    compliance_expect_result(doc, "foo[?key]", "[{\"key\":true},{\"key\":[0]},{\"key\":{\"a\":\"b\"}},{\"key\":0},{\"key\":1}]")
+    compliance_expect_result(doc, "foo[?!key]", "[{\"key\":false},{\"key\":[]},{\"key\":{}},{\"key\":null},{\"notkey\":true}]")
+    compliance_expect_result(doc, "foo[?key == `null`]", "[{\"key\":null},{\"notkey\":true}]")
+}
+
+test "compliance: filters #15" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[0,1,2,3,4,5,6,7,8,9]}")?
+    compliance_expect_result(doc, "foo[?@ < `5`]", "[0,1,2,3,4]")
+    compliance_expect_result(doc, "foo[?`5` > @]", "[0,1,2,3,4]")
+    compliance_expect_result(doc, "foo[?@ == @]", "[0,1,2,3,4,5,6,7,8,9]")
+}
+
+test "compliance: multiselect #0" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":{\"bar\":\"bar\",\"baz\":\"baz\",\"qux\":\"qux\",\"nested\":{\"one\":{\"a\":\"first\",\"b\":\"second\",\"c\":\"third\"},\"two\":{\"a\":\"first\",\"b\":\"second\",\"c\":\"third\"},\"three\":{\"a\":\"first\",\"b\":\"second\",\"c\":{\"inner\":\"third\"}}}},\"bar\":1,\"baz\":2,\"qux\\\"\":3}")?
+    compliance_expect_result(doc, "foo.{bar: bar}", "{\"bar\":\"bar\"}")
+    compliance_expect_result(doc, "foo.{\"bar\": bar}", "{\"bar\":\"bar\"}")
+    compliance_expect_result(doc, "foo.{\"foo.bar\": bar}", "{\"foo.bar\":\"bar\"}")
+    compliance_expect_result(doc, "foo.{bar: bar, baz: baz}", "{\"bar\":\"bar\",\"baz\":\"baz\"}")
+    compliance_expect_result(doc, "foo.{\"bar\": bar, \"baz\": baz}", "{\"bar\":\"bar\",\"baz\":\"baz\"}")
+    compliance_expect_result(doc, "{\"baz\": baz, \"qux\\\"\": \"qux\\\"\"}", "{\"baz\":2,\"qux\\\"\":3}")
+    compliance_expect_result(doc, "foo.{bar:bar,baz:baz}", "{\"bar\":\"bar\",\"baz\":\"baz\"}")
+    compliance_expect_result(doc, "foo.{bar: bar,qux: qux}", "{\"bar\":\"bar\",\"qux\":\"qux\"}")
+    compliance_expect_result(doc, "foo.{bar: bar, noexist: noexist}", "{\"bar\":\"bar\",\"noexist\":null}")
+    compliance_expect_result(doc, "foo.{noexist: noexist, alsonoexist: alsonoexist}", "{\"noexist\":null,\"alsonoexist\":null}")
+    compliance_expect_result(doc, "foo.badkey.{nokey: nokey, alsonokey: alsonokey}", "null")
+    compliance_expect_result(doc, "foo.nested.*.{a: a,b: b}", "[{\"a\":\"first\",\"b\":\"second\"},{\"a\":\"first\",\"b\":\"second\"},{\"a\":\"first\",\"b\":\"second\"}]")
+    compliance_expect_result(doc, "foo.nested.three.{a: a, cinner: c.inner}", "{\"a\":\"first\",\"cinner\":\"third\"}")
+    compliance_expect_result(doc, "foo.nested.three.{a: a, c: c.inner.bad.key}", "{\"a\":\"first\",\"c\":null}")
+    compliance_expect_result(doc, "foo.{a: nested.one.a, b: nested.two.b}", "{\"a\":\"first\",\"b\":\"second\"}")
+    compliance_expect_result(doc, "{bar: bar, baz: baz}", "{\"bar\":1,\"baz\":2}")
+    compliance_expect_result(doc, "{bar: bar}", "{\"bar\":1}")
+    compliance_expect_result(doc, "{otherkey: bar}", "{\"otherkey\":1}")
+    compliance_expect_result(doc, "{no: no, exist: exist}", "{\"no\":null,\"exist\":null}")
+    compliance_expect_result(doc, "foo.[bar]", "[\"bar\"]")
+    compliance_expect_result(doc, "foo.[bar,baz]", "[\"bar\",\"baz\"]")
+    compliance_expect_result(doc, "foo.[bar,qux]", "[\"bar\",\"qux\"]")
+    compliance_expect_result(doc, "foo.[bar,noexist]", "[\"bar\",null]")
+    compliance_expect_result(doc, "foo.[noexist,alsonoexist]", "[null,null]")
+}
+
+test "compliance: multiselect #1" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":{\"bar\":1,\"baz\":[2,3,4]}}")?
+    compliance_expect_result(doc, "foo.{bar:bar,baz:baz}", "{\"bar\":1,\"baz\":[2,3,4]}")
+    compliance_expect_result(doc, "foo.[bar,baz[0]]", "[1,2]")
+    compliance_expect_result(doc, "foo.[bar,baz[1]]", "[1,3]")
+    compliance_expect_result(doc, "foo.[bar,baz[2]]", "[1,4]")
+    compliance_expect_result(doc, "foo.[bar,baz[3]]", "[1,null]")
+    compliance_expect_result(doc, "foo.[bar[0],baz[3]]", "[null,null]")
+}
+
+test "compliance: multiselect #2" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":{\"bar\":1,\"baz\":2}}")?
+    compliance_expect_result(doc, "foo.{bar: bar, baz: baz}", "{\"bar\":1,\"baz\":2}")
+    compliance_expect_result(doc, "foo.[bar,baz]", "[1,2]")
+}
+
+test "compliance: multiselect #3" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":{\"bar\":{\"baz\":[{\"common\":\"first\",\"one\":1},{\"common\":\"second\",\"two\":2}]},\"ignoreme\":1,\"includeme\":true}}")?
+    compliance_expect_result(doc, "foo.{bar: bar.baz[1],includeme: includeme}", "{\"bar\":{\"common\":\"second\",\"two\":2},\"includeme\":true}")
+    compliance_expect_result(doc, "foo.{\"bar.baz.two\": bar.baz[1].two, includeme: includeme}", "{\"bar.baz.two\":2,\"includeme\":true}")
+    compliance_expect_result(doc, "foo.[includeme, bar.baz[*].common]", "[true,[\"first\",\"second\"]]")
+    compliance_expect_result(doc, "foo.[includeme, bar.baz[*].none]", "[true,[]]")
+    compliance_expect_result(doc, "foo.[includeme, bar.baz[].common]", "[true,[\"first\",\"second\"]]")
+}
+
+test "compliance: multiselect #4" {
+    let doc: std.json.Value = std.json.Value.parse("{\"reservations\":[{\"instances\":[{\"id\":\"id1\",\"name\":\"first\"},{\"id\":\"id2\",\"name\":\"second\"}]},{\"instances\":[{\"id\":\"id3\",\"name\":\"third\"},{\"id\":\"id4\",\"name\":\"fourth\"}]}]}")?
+    compliance_expect_result(doc, "reservations[*].instances[*].{id: id, name: name}", "[[{\"id\":\"id1\",\"name\":\"first\"},{\"id\":\"id2\",\"name\":\"second\"}],[{\"id\":\"id3\",\"name\":\"third\"},{\"id\":\"id4\",\"name\":\"fourth\"}]]")
+    compliance_expect_result(doc, "reservations[].instances[].{id: id, name: name}", "[{\"id\":\"id1\",\"name\":\"first\"},{\"id\":\"id2\",\"name\":\"second\"},{\"id\":\"id3\",\"name\":\"third\"},{\"id\":\"id4\",\"name\":\"fourth\"}]")
+    compliance_expect_result(doc, "reservations[].instances[].[id, name]", "[[\"id1\",\"first\"],[\"id2\",\"second\"],[\"id3\",\"third\"],[\"id4\",\"fourth\"]]")
+}
+
+test "compliance: multiselect #5" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":[{\"bar\":[{\"qux\":2,\"baz\":1},{\"qux\":4,\"baz\":3}]},{\"bar\":[{\"qux\":6,\"baz\":5},{\"qux\":8,\"baz\":7}]}]}")?
+    compliance_expect_result(doc, "foo", "[{\"bar\":[{\"qux\":2,\"baz\":1},{\"qux\":4,\"baz\":3}]},{\"bar\":[{\"qux\":6,\"baz\":5},{\"qux\":8,\"baz\":7}]}]")
+    compliance_expect_result(doc, "foo[]", "[{\"bar\":[{\"qux\":2,\"baz\":1},{\"qux\":4,\"baz\":3}]},{\"bar\":[{\"qux\":6,\"baz\":5},{\"qux\":8,\"baz\":7}]}]")
+    compliance_expect_result(doc, "foo[].bar", "[[{\"qux\":2,\"baz\":1},{\"qux\":4,\"baz\":3}],[{\"qux\":6,\"baz\":5},{\"qux\":8,\"baz\":7}]]")
+    compliance_expect_result(doc, "foo[].bar[]", "[{\"qux\":2,\"baz\":1},{\"qux\":4,\"baz\":3},{\"qux\":6,\"baz\":5},{\"qux\":8,\"baz\":7}]")
+    compliance_expect_result(doc, "foo[].bar[].[baz, qux]", "[[1,2],[3,4],[5,6],[7,8]]")
+    compliance_expect_result(doc, "foo[].bar[].[baz]", "[[1],[3],[5],[7]]")
+    compliance_expect_result(doc, "foo[].bar[].[baz, qux][]", "[1,2,3,4,5,6,7,8]")
+}
+
+test "compliance: multiselect #6" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":{\"baz\":[{\"bar\":\"abc\"},{\"bar\":\"def\"}],\"qux\":[\"zero\"]}}")?
+    compliance_expect_result(doc, "foo.[baz[*].bar, qux[0]]", "[[\"abc\",\"def\"],\"zero\"]")
+}
+
+test "compliance: multiselect #7" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":{\"baz\":[{\"bar\":\"a\",\"bam\":\"b\",\"boo\":\"c\"},{\"bar\":\"d\",\"bam\":\"e\",\"boo\":\"f\"}],\"qux\":[\"zero\"]}}")?
+    compliance_expect_result(doc, "foo.[baz[*].[bar, boo], qux[0]]", "[[[\"a\",\"c\"],[\"d\",\"f\"]],\"zero\"]")
+}
+
+test "compliance: multiselect #8" {
+    let doc: std.json.Value = std.json.Value.parse("{\"foo\":{\"baz\":[{\"bar\":\"a\",\"bam\":\"b\",\"boo\":\"c\"},{\"bar\":\"d\",\"bam\":\"e\",\"boo\":\"f\"}],\"qux\":[\"zero\"]}}")?
+    compliance_expect_result(doc, "foo.[baz[*].not_there || baz[*].bar, qux[0]]", "[[\"a\",\"d\"],\"zero\"]")
+}
+
+test "compliance: multiselect #9" {
+    let doc: std.json.Value = std.json.Value.parse("{\"type\":\"object\"}")?
+    compliance_expect_result(doc, "[[*],*]", "[null,[\"object\"]]")
+}
+
+test "compliance: multiselect #10" {
+    let doc: std.json.Value = std.json.Value.parse("[]")?
+    compliance_expect_result(doc, "[[*]]", "[[]]")
+    compliance_expect_result(doc, "missing.{foo: bar}", "null")
+}
+
+test "compliance: identifiers 0..24" {
+    let d0: std.json.Value = std.json.Value.parse("{\"__L\":true}")?
+    compliance_expect_result(d0, "__L", "true")
+    let d1: std.json.Value = std.json.Value.parse("{\"!\\r\":true}")?
+    compliance_expect_result(d1, "\"!\\r\"", "true")
+    let d2: std.json.Value = std.json.Value.parse("{\"Y_1623\":true}")?
+    compliance_expect_result(d2, "Y_1623", "true")
+    let d3: std.json.Value = std.json.Value.parse("{\"x\":true}")?
+    compliance_expect_result(d3, "x", "true")
+    let d4: std.json.Value = std.json.Value.parse("{\"\\tF캻\":true}")?
+    compliance_expect_result(d4, "\"\\tF\\uCebb\"", "true")
+    let d5: std.json.Value = std.json.Value.parse("{\" \\t\":true}")?
+    compliance_expect_result(d5, "\" \\t\"", "true")
+    let d6: std.json.Value = std.json.Value.parse("{\" \":true}")?
+    compliance_expect_result(d6, "\" \"", "true")
+    let d7: std.json.Value = std.json.Value.parse("{\"v2\":true}")?
+    compliance_expect_result(d7, "v2", "true")
+    let d8: std.json.Value = std.json.Value.parse("{\"\\t\":true}")?
+    compliance_expect_result(d8, "\"\\t\"", "true")
+    let d9: std.json.Value = std.json.Value.parse("{\"_X\":true}")?
+    compliance_expect_result(d9, "_X", "true")
+    let d10: std.json.Value = std.json.Value.parse("{\"\\t4򆤕\":true}")?
+    compliance_expect_result(d10, "\"\\t4\\ud9da\\udd15\"", "true")
+    let d11: std.json.Value = std.json.Value.parse("{\"v24_W\":true}")?
+    compliance_expect_result(d11, "v24_W", "true")
+    let d12: std.json.Value = std.json.Value.parse("{\"H\":true}")?
+    compliance_expect_result(d12, "\"H\"", "true")
+    let d13: std.json.Value = std.json.Value.parse("{\"\\f\":true}")?
+    compliance_expect_result(d13, "\"\\f\"", "true")
+    let d14: std.json.Value = std.json.Value.parse("{\"E4\":true}")?
+    compliance_expect_result(d14, "\"E4\"", "true")
+    let d15: std.json.Value = std.json.Value.parse("{\"!\":true}")?
+    compliance_expect_result(d15, "\"!\"", "true")
+    let d16: std.json.Value = std.json.Value.parse("{\"tM\":true}")?
+    compliance_expect_result(d16, "tM", "true")
+    let d17: std.json.Value = std.json.Value.parse("{\" [\":true}")?
+    compliance_expect_result(d17, "\" [\"", "true")
+    let d18: std.json.Value = std.json.Value.parse("{\"R!\":true}")?
+    compliance_expect_result(d18, "\"R!\"", "true")
+    let d19: std.json.Value = std.json.Value.parse("{\"_6W\":true}")?
+    compliance_expect_result(d19, "_6W", "true")
+    let d20: std.json.Value = std.json.Value.parse("{\"ꮡ\\r\":true}")?
+    compliance_expect_result(d20, "\"\\uaBA1\\r\"", "true")
+    let d21: std.json.Value = std.json.Value.parse("{\"tL7\":true}")?
+    compliance_expect_result(d21, "tL7", "true")
+    let d22: std.json.Value = std.json.Value.parse("{\"<<U\\t\":true}")?
+    compliance_expect_result(d22, "\"<<U\\t\"", "true")
+    let d23: std.json.Value = std.json.Value.parse("{\"믎﫻\":true}")?
+    compliance_expect_result(d23, "\"\\ubBcE\\ufAfB\"", "true")
+    let d24: std.json.Value = std.json.Value.parse("{\"sNA_\":true}")?
+    compliance_expect_result(d24, "sNA_", "true")
+}
+
+test "compliance: identifiers 25..49" {
+    let d25: std.json.Value = std.json.Value.parse("{\"9\":true}")?
+    compliance_expect_result(d25, "\"9\"", "true")
+    let d26: std.json.Value = std.json.Value.parse("{\"\\\\\\b񂲃\":true}")?
+    compliance_expect_result(d26, "\"\\\\\\b\\ud8cb\\udc83\"", "true")
+    let d27: std.json.Value = std.json.Value.parse("{\"r\":true}")?
+    compliance_expect_result(d27, "\"r\"", "true")
+    let d28: std.json.Value = std.json.Value.parse("{\"Q\":true}")?
+    compliance_expect_result(d28, "Q", "true")
+    let d29: std.json.Value = std.json.Value.parse("{\"_Q__7GL8\":true}")?
+    compliance_expect_result(d29, "_Q__7GL8", "true")
+    let d30: std.json.Value = std.json.Value.parse("{\"\\\\\":true}")?
+    compliance_expect_result(d30, "\"\\\\\"", "true")
+    let d31: std.json.Value = std.json.Value.parse("{\"RR9_\":true}")?
+    compliance_expect_result(d31, "RR9_", "true")
+    let d32: std.json.Value = std.json.Value.parse("{\"\\r\\f:\":true}")?
+    compliance_expect_result(d32, "\"\\r\\f:\"", "true")
+    let d33: std.json.Value = std.json.Value.parse("{\"r7\":true}")?
+    compliance_expect_result(d33, "r7", "true")
+    let d34: std.json.Value = std.json.Value.parse("{\"-\":true}")?
+    compliance_expect_result(d34, "\"-\"", "true")
+    let d35: std.json.Value = std.json.Value.parse("{\"p9\":true}")?
+    compliance_expect_result(d35, "p9", "true")
+    let d36: std.json.Value = std.json.Value.parse("{\"__\":true}")?
+    compliance_expect_result(d36, "__", "true")
+    let d37: std.json.Value = std.json.Value.parse("{\"\\b\\t\":true}")?
+    compliance_expect_result(d37, "\"\\b\\t\"", "true")
+    let d38: std.json.Value = std.json.Value.parse("{\"O_\":true}")?
+    compliance_expect_result(d38, "O_", "true")
+    let d39: std.json.Value = std.json.Value.parse("{\"_r_8\":true}")?
+    compliance_expect_result(d39, "_r_8", "true")
+    let d40: std.json.Value = std.json.Value.parse("{\"_j\":true}")?
+    compliance_expect_result(d40, "_j", "true")
+    let d41: std.json.Value = std.json.Value.parse("{\":\":true}")?
+    compliance_expect_result(d41, "\":\"", "true")
+    let d42: std.json.Value = std.json.Value.parse("{\"\\rB\":true}")?
+    compliance_expect_result(d42, "\"\\rB\"", "true")
+    let d43: std.json.Value = std.json.Value.parse("{\"Obf\":true}")?
+    compliance_expect_result(d43, "Obf", "true")
+    let d44: std.json.Value = std.json.Value.parse("{\"\\n\":true}")?
+    compliance_expect_result(d44, "\"\\n\"", "true")
+    let d45: std.json.Value = std.json.Value.parse("{\"\\f󥌳\":true}")?
+    compliance_expect_result(d45, "\"\\f󥌳\"", "true")
+    let d46: std.json.Value = std.json.Value.parse("{\"\\\\俜\":true}")?
+    compliance_expect_result(d46, "\"\\\\\\u4FDc\"", "true")
+    let d47: std.json.Value = std.json.Value.parse("{\"\\r\":true}")?
+    compliance_expect_result(d47, "\"\\r\"", "true")
+    let d48: std.json.Value = std.json.Value.parse("{\"m_\":true}")?
+    compliance_expect_result(d48, "m_", "true")
+    let d49: std.json.Value = std.json.Value.parse("{\"\\r\\fB \":true}")?
+    compliance_expect_result(d49, "\"\\r\\fB \"", "true")
+}
+
+test "compliance: identifiers 50..74" {
+    let d50: std.json.Value = std.json.Value.parse("{\"+\\\"\\\"\":true}")?
+    compliance_expect_result(d50, "\"+\\\"\\\"\"", "true")
+    let d51: std.json.Value = std.json.Value.parse("{\"Mg\":true}")?
+    compliance_expect_result(d51, "Mg", "true")
+    let d52: std.json.Value = std.json.Value.parse("{\"\\\"!/\":true}")?
+    compliance_expect_result(d52, "\"\\\"!\\/\"", "true")
+    let d53: std.json.Value = std.json.Value.parse("{\"7\\\"\":true}")?
+    compliance_expect_result(d53, "\"7\\\"\"", "true")
+    let d54: std.json.Value = std.json.Value.parse("{\"\\\\󞢤S\":true}")?
+    compliance_expect_result(d54, "\"\\\\󞢤S\"", "true")
+    let d55: std.json.Value = std.json.Value.parse("{\"\\\"\":true}")?
+    compliance_expect_result(d55, "\"\\\"\"", "true")
+    let d56: std.json.Value = std.json.Value.parse("{\"Kl\":true}")?
+    compliance_expect_result(d56, "Kl", "true")
+    let d57: std.json.Value = std.json.Value.parse("{\"\\b\\b\":true}")?
+    compliance_expect_result(d57, "\"\\b\\b\"", "true")
+    let d58: std.json.Value = std.json.Value.parse("{\">\":true}")?
+    compliance_expect_result(d58, "\">\"", "true")
+    let d59: std.json.Value = std.json.Value.parse("{\"hvu\":true}")?
+    compliance_expect_result(d59, "hvu", "true")
+    let d60: std.json.Value = std.json.Value.parse("{\"; !\":true}")?
+    compliance_expect_result(d60, "\"; !\"", "true")
+    let d61: std.json.Value = std.json.Value.parse("{\"hU\":true}")?
+    compliance_expect_result(d61, "hU", "true")
+    let d62: std.json.Value = std.json.Value.parse("{\"!I\\n/\":true}")?
+    compliance_expect_result(d62, "\"!I\\n\\/\"", "true")
+    let d63: std.json.Value = std.json.Value.parse("{\"\":true}")?
+    compliance_expect_result(d63, "\"\\uEEbF\"", "true")
+    let d64: std.json.Value = std.json.Value.parse("{\"U)\\t\":true}")?
+    compliance_expect_result(d64, "\"U)\\t\"", "true")
+    let d65: std.json.Value = std.json.Value.parse("{\"fa0_9\":true}")?
+    compliance_expect_result(d65, "fa0_9", "true")
+    let d66: std.json.Value = std.json.Value.parse("{\"/\":true}")?
+    compliance_expect_result(d66, "\"/\"", "true")
+    let d67: std.json.Value = std.json.Value.parse("{\"Gy\":true}")?
+    compliance_expect_result(d67, "Gy", "true")
+    let d68: std.json.Value = std.json.Value.parse("{\"\\b\":true}")?
+    compliance_expect_result(d68, "\"\\b\"", "true")
+    let d69: std.json.Value = std.json.Value.parse("{\"<\":true}")?
+    compliance_expect_result(d69, "\"<\"", "true")
+    let d70: std.json.Value = std.json.Value.parse("{\"\\t\":true}")?
+    compliance_expect_result(d70, "\"\\t\"", "true")
+    let d71: std.json.Value = std.json.Value.parse("{\"\\t&\\\\\\r\":true}")?
+    compliance_expect_result(d71, "\"\\t&\\\\\\r\"", "true")
+    let d72: std.json.Value = std.json.Value.parse("{\"#\":true}")?
+    compliance_expect_result(d72, "\"#\"", "true")
+    let d73: std.json.Value = std.json.Value.parse("{\"B__\":true}")?
+    compliance_expect_result(d73, "B__", "true")
+    let d74: std.json.Value = std.json.Value.parse("{\"\\nS \\n\":true}")?
+    compliance_expect_result(d74, "\"\\nS \\n\"", "true")
+}
+
+test "compliance: identifiers 75..99" {
+    let d75: std.json.Value = std.json.Value.parse("{\"Bp\":true}")?
+    compliance_expect_result(d75, "Bp", "true")
+    let d76: std.json.Value = std.json.Value.parse("{\",\\t;\":true}")?
+    compliance_expect_result(d76, "\",\\t;\"", "true")
+    let d77: std.json.Value = std.json.Value.parse("{\"B_q\":true}")?
+    compliance_expect_result(d77, "B_q", "true")
+    let d78: std.json.Value = std.json.Value.parse("{\"/+\\t\\n\\b!Z\":true}")?
+    compliance_expect_result(d78, "\"\\/+\\t\\n\\b!Z\"", "true")
+    let d79: std.json.Value = std.json.Value.parse("{\"󇟇\\\\ueFAc\":true}")?
+    compliance_expect_result(d79, "\"󇟇\\\\ueFAc\"", "true")
+    let d80: std.json.Value = std.json.Value.parse("{\":\\f\":true}")?
+    compliance_expect_result(d80, "\":\\f\"", "true")
+    let d81: std.json.Value = std.json.Value.parse("{\"/\":true}")?
+    compliance_expect_result(d81, "\"\\/\"", "true")
+    let d82: std.json.Value = std.json.Value.parse("{\"_BW_6Hg_Gl\":true}")?
+    compliance_expect_result(d82, "_BW_6Hg_Gl", "true")
+    let d83: std.json.Value = std.json.Value.parse("{\"􃰂\":true}")?
+    compliance_expect_result(d83, "\"􃰂\"", "true")
+    let d84: std.json.Value = std.json.Value.parse("{\"zs1DC\":true}")?
+    compliance_expect_result(d84, "zs1DC", "true")
+    let d85: std.json.Value = std.json.Value.parse("{\"__434\":true}")?
+    compliance_expect_result(d85, "__434", "true")
+    let d86: std.json.Value = std.json.Value.parse("{\"󵅁\":true}")?
+    compliance_expect_result(d86, "\"󵅁\"", "true")
+    let d87: std.json.Value = std.json.Value.parse("{\"Z_5\":true}")?
+    compliance_expect_result(d87, "Z_5", "true")
+    let d88: std.json.Value = std.json.Value.parse("{\"z_M_\":true}")?
+    compliance_expect_result(d88, "z_M_", "true")
+    let d89: std.json.Value = std.json.Value.parse("{\"YU_2\":true}")?
+    compliance_expect_result(d89, "YU_2", "true")
+    let d90: std.json.Value = std.json.Value.parse("{\"_0\":true}")?
+    compliance_expect_result(d90, "_0", "true")
+    let d91: std.json.Value = std.json.Value.parse("{\"\\b+\":true}")?
+    compliance_expect_result(d91, "\"\\b+\"", "true")
+    let d92: std.json.Value = std.json.Value.parse("{\"\\\"\":true}")?
+    compliance_expect_result(d92, "\"\\\"\"", "true")
+    let d93: std.json.Value = std.json.Value.parse("{\"D7\":true}")?
+    compliance_expect_result(d93, "D7", "true")
+    let d94: std.json.Value = std.json.Value.parse("{\"_62L\":true}")?
+    compliance_expect_result(d94, "_62L", "true")
+    let d95: std.json.Value = std.json.Value.parse("{\"\\tK\\t\":true}")?
+    compliance_expect_result(d95, "\"\\tK\\t\"", "true")
+    let d96: std.json.Value = std.json.Value.parse("{\"\\n\\\\\\f\":true}")?
+    compliance_expect_result(d96, "\"\\n\\\\\\f\"", "true")
+    let d97: std.json.Value = std.json.Value.parse("{\"I_\":true}")?
+    compliance_expect_result(d97, "I_", "true")
+    let d98: std.json.Value = std.json.Value.parse("{\"W_a0_\":true}")?
+    compliance_expect_result(d98, "W_a0_", "true")
+    let d99: std.json.Value = std.json.Value.parse("{\"BQ\":true}")?
+    compliance_expect_result(d99, "BQ", "true")
+}
+
+test "compliance: identifiers 100..124" {
+    let d100: std.json.Value = std.json.Value.parse("{\"\\tX$$ꮻ\":true}")?
+    compliance_expect_result(d100, "\"\\tX$$\\uABBb\"", "true")
+    let d101: std.json.Value = std.json.Value.parse("{\"Z9\":true}")?
+    compliance_expect_result(d101, "Z9", "true")
+    let d102: std.json.Value = std.json.Value.parse("{\"\\b%\\\"򞄏\":true}")?
+    compliance_expect_result(d102, "\"\\b%\\\"򞄏\"", "true")
+    let d103: std.json.Value = std.json.Value.parse("{\"_F\":true}")?
+    compliance_expect_result(d103, "_F", "true")
+    let d104: std.json.Value = std.json.Value.parse("{\"!,\":true}")?
+    compliance_expect_result(d104, "\"!,\"", "true")
+    let d105: std.json.Value = std.json.Value.parse("{\"\\\"!\":true}")?
+    compliance_expect_result(d105, "\"\\\"!\"", "true")
+    let d106: std.json.Value = std.json.Value.parse("{\"Hh\":true}")?
+    compliance_expect_result(d106, "Hh", "true")
+    let d107: std.json.Value = std.json.Value.parse("{\"&\":true}")?
+    compliance_expect_result(d107, "\"&\"", "true")
+    let d108: std.json.Value = std.json.Value.parse("{\"9\\r\\\\R\":true}")?
+    compliance_expect_result(d108, "\"9\\r\\\\R\"", "true")
+    let d109: std.json.Value = std.json.Value.parse("{\"M_k\":true}")?
+    compliance_expect_result(d109, "M_k", "true")
+    let d110: std.json.Value = std.json.Value.parse("{\"!\\b\\n󑩒\\\"\\\"\":true}")?
+    compliance_expect_result(d110, "\"!\\b\\n󑩒\\\"\\\"\"", "true")
+    let d111: std.json.Value = std.json.Value.parse("{\"6\":true}")?
+    compliance_expect_result(d111, "\"6\"", "true")
+    let d112: std.json.Value = std.json.Value.parse("{\"_7\":true}")?
+    compliance_expect_result(d112, "_7", "true")
+    let d113: std.json.Value = std.json.Value.parse("{\"0\":true}")?
+    compliance_expect_result(d113, "\"0\"", "true")
+    let d114: std.json.Value = std.json.Value.parse("{\"\\\\8\\\\\":true}")?
+    compliance_expect_result(d114, "\"\\\\8\\\\\"", "true")
+    let d115: std.json.Value = std.json.Value.parse("{\"b7eo\":true}")?
+    compliance_expect_result(d115, "b7eo", "true")
+    let d116: std.json.Value = std.json.Value.parse("{\"xIUo9\":true}")?
+    compliance_expect_result(d116, "xIUo9", "true")
+    let d117: std.json.Value = std.json.Value.parse("{\"5\":true}")?
+    compliance_expect_result(d117, "\"5\"", "true")
+    let d118: std.json.Value = std.json.Value.parse("{\"?\":true}")?
+    compliance_expect_result(d118, "\"?\"", "true")
+    let d119: std.json.Value = std.json.Value.parse("{\"sU\":true}")?
+    compliance_expect_result(d119, "sU", "true")
+    let d120: std.json.Value = std.json.Value.parse("{\"VH2&H\\\\/\":true}")?
+    compliance_expect_result(d120, "\"VH2&H\\\\\\/\"", "true")
+    let d121: std.json.Value = std.json.Value.parse("{\"_C\":true}")?
+    compliance_expect_result(d121, "_C", "true")
+    let d122: std.json.Value = std.json.Value.parse("{\"_\":true}")?
+    compliance_expect_result(d122, "_", "true")
+    let d123: std.json.Value = std.json.Value.parse("{\"<\\t\":true}")?
+    compliance_expect_result(d123, "\"<\\t\"", "true")
+    let d124: std.json.Value = std.json.Value.parse("{\"𝄞\":true}")?
+    compliance_expect_result(d124, "\"\\uD834\\uDD1E\"", "true")
+}

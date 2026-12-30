@@ -1,0 +1,542 @@
+/// Single-pass byte-oriented lexer for JMESPath expressions.
+namespace jmespath
+
+/// Lexical tokens of the JMESPath grammar.
+@derive(std.Eq, std.Show)
+pub enum Token {
+    Identifier { pub value: str },
+    QuotedIdentifier { pub value: str },
+    Number { pub value: i32 },
+    Literal { pub value: std.json.Value },
+    Dot,
+    Star,
+    Flatten,
+    And,
+    Or,
+    Pipe,
+    Filter,
+    Lbracket,
+    Rbracket,
+    Comma,
+    Colon,
+    Not,
+    Ne,
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    At,
+    Ampersand,
+    Lparen,
+    Rparen,
+    Lbrace,
+    Rbrace,
+    Eof,
+}
+
+/// Token paired with its byte offset in the source expression.
+@derive(std.Eq, std.Show)
+pub struct SpannedToken {
+    pub offset: u64,
+    pub token: Token,
+}
+
+/// Binding power constants matching the JMESPath specification precedence table.
+priv const LBP_PIPE: u64 = 1
+priv const LBP_OR: u64 = 2
+priv const LBP_AND: u64 = 3
+priv const LBP_CMP: u64 = 5
+priv const LBP_FLATTEN: u64 = 9
+priv const LBP_STAR: u64 = 20
+priv const LBP_FILTER: u64 = 21
+priv const LBP_DOT: u64 = 40
+priv const LBP_NOT: u64 = 45
+priv const LBP_LBRACE: u64 = 50
+priv const LBP_LBRACKET: u64 = 55
+priv const LBP_LPAREN: u64 = 60
+
+/// Returns the left binding power of `t` for Pratt parsing.
+@inline
+pub fn Token.lbp(t: Token) -> u64 {
+    match t {
+        .Pipe => LBP_PIPE,
+        .Or => LBP_OR,
+        .And => LBP_AND,
+        .Eq | .Gt | .Lt | .Gte | .Lte | .Ne => LBP_CMP,
+        .Flatten => LBP_FLATTEN,
+        .Star => LBP_STAR,
+        .Filter => LBP_FILTER,
+        .Dot => LBP_DOT,
+        .Not => LBP_NOT,
+        .Lbrace => LBP_LBRACE,
+        .Lbracket => LBP_LBRACKET,
+        .Lparen => LBP_LPAREN,
+        _ => 0u64,
+    }
+}
+
+/// Returns a short display label for diagnostics.
+pub fn Token.label(t: Token) -> str {
+    match t {
+        .Identifier { value } => "Identifier(${value})",
+        .QuotedIdentifier { value } => "QuotedIdentifier(${value})",
+        .Number { value } => "Number(${value})",
+        .Literal { .. } => "Literal",
+        .Dot => "'.'",
+        .Star => "'*'",
+        .Flatten => "'[]'",
+        .And => "'&&'",
+        .Or => "'||'",
+        .Pipe => "'|'",
+        .Filter => "'[?'",
+        .Lbracket => "'['",
+        .Rbracket => "']'",
+        .Comma => "','",
+        .Colon => "':'",
+        .Not => "'!'",
+        .Ne => "'!='",
+        .Eq => "'=='",
+        .Gt => "'>'",
+        .Gte => "'>='",
+        .Lt => "'<'",
+        .Lte => "'<='",
+        .At => "'@'",
+        .Ampersand => "'&'",
+        .Lparen => "'('",
+        .Rparen => "')'",
+        .Lbrace => "'{'",
+        .Rbrace => "'}'",
+        .Eof => "Eof",
+    }
+}
+
+@inline
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline
+priv fn is_ident_cont(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Lexes an unquoted identifier starting at `start` (`is_ident_start(bytes[start])`).
+@inline
+priv fn scan_identifier(expr: str, bytes: [u8], mut i: u64) -> Token {
+    let start: u64 = i
+    let n: u64 = bytes.len()
+    i += 1u64
+    while i < n && is_ident_cont(bytes[i]) {
+        i += 1u64
+    }
+    .Identifier { value: expr[start..i].clone() }
+}
+
+/// Lexes a non-negative integer literal starting at `start` (`bytes[start]` is `'0'..'9'`).
+priv fn scan_positive_number(expr: str, bytes: [u8], mut i: u64) -> Token fails { JmespathError } {
+    let start: u64 = i
+    let n: u64 = bytes.len()
+    let acc: u64 = 0u64
+    let max_pos: u64 = 2147483647u64
+    while i < n && is_ascii_digit(bytes[i]) {
+        let d: u64 = (bytes[i] - '0').to_u64()
+        if acc > (max_pos - d) / 10u64 {
+            fail JmespathError.parse(expr, start, "Expected valid number")
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Number { value: acc.to_i32() }
+}
+
+/// Lexes a negative integer literal starting at `start` (`bytes[start] == '-'`).
+/// Per JMESPath grammar, `'-'` must be followed by `'1'..'9'`.
+priv fn scan_negative_number(expr: str, bytes: [u8], mut i: u64) -> Token fails { JmespathError } {
+    let start: u64 = i
+    let n: u64 = bytes.len()
+    i += 1u64
+    if i >= n || bytes[i] < '1' || bytes[i] > '9' {
+        fail JmespathError.parse(expr, start, "'-' must be followed by numbers 1-9")
+    }
+    let acc: u64 = 0u64
+    let max_neg: u64 = 2147483648u64
+    while i < n && is_ascii_digit(bytes[i]) {
+        let d: u64 = (bytes[i] - '0').to_u64()
+        if acc > (max_neg - d) / 10u64 {
+            fail JmespathError.parse(expr, start, "Expected valid number")
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    let val: i32 = if acc == max_neg {
+        std.i32.MIN
+    } else {
+        0i32 - acc.to_i32()
+    }
+    .Number { value: val }
+}
+
+/// Lexes a JSON-escaped quoted identifier `"..."` starting at `start`.
+priv fn scan_quoted_identifier(expr: str, bytes: [u8], mut i: u64) -> Token fails { JmespathError } {
+    let start: u64 = i
+    let n: u64 = bytes.len()
+    i += 1u64
+    let has_escape: bool = false
+    let closed: bool = false
+    let end_q: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '"' {
+            end_q = i
+            i += 1u64
+            closed = true
+            break
+        } else if b == '\\' {
+            has_escape = true
+            i += 1u64
+            if i >= n {
+                break
+            }
+            i += 1u64
+        } else if b < 0x20u8 {
+            fail JmespathError.parse(expr, start, "Unable to parse quoted identifier: unescaped control character")
+        } else {
+            i += 1u64
+        }
+    }
+    if !closed {
+        let tail: view str = expr[start..n]
+        fail JmespathError.parse(expr, start, "Unclosed \" delimiter: ${tail}")
+    }
+    if !has_escape {
+        return .QuotedIdentifier { value: expr[(start + 1u64)..end_q].clone() }
+    }
+    let decoded: str = try {
+        std.json.decode_bytes<str>(bytes[start..(end_q + 1u64)])?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            let inner: view str = expr[(start + 1u64)..end_q]
+            fail JmespathError.parse(expr, start, "Unable to parse quoted identifier ${inner}: expected ${expected}")
+        },
+    }
+    .QuotedIdentifier { value: move decoded }
+}
+
+/// Lexes a raw string literal `'...'` starting at `start`.
+/// Only `\'` is unescaped to `'`; `\\` stays `\\` and any other `\x` stays verbatim.
+priv fn scan_raw_string(expr: str, bytes: [u8], mut i: u64) -> Token fails { JmespathError } {
+    let start: u64 = i
+    let n: u64 = bytes.len()
+    i += 1u64
+    // Fast path: scan until first `'` or `\`.
+    let scan: u64 = i
+    while scan < n && bytes[scan] != '\'' && bytes[scan] != '\\' {
+        scan += 1u64
+    }
+    if scan < n && bytes[scan] == '\'' {
+        let s: str = expr[i..scan].clone()
+        i = scan + 1u64
+        return .Literal { value: .Str { value: move s } }
+    }
+    // Slow path: contains backslashes (or unclosed).
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(scan - i + 16u64)
+    if scan > i {
+        buf.push_bytes(bytes[i..scan])
+    }
+    i = scan
+    let closed: bool = false
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '\'' {
+            i += 1u64
+            closed = true
+            break
+        } else if b == '\\' {
+            if i + 1u64 >= n {
+                buf.push_byte('\\')
+                i += 1u64
+                break
+            }
+            let next_b: u8 = bytes[i + 1u64]
+            if next_b == '\'' {
+                buf.push_byte('\'')
+                i += 2u64
+            } else if next_b == '\\' {
+                buf.push_byte('\\')
+                buf.push_byte('\\')
+                i += 2u64
+            } else {
+                buf.push_byte('\\')
+                i += 1u64
+            }
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    if !closed {
+        let tail: view str = expr[start..n]
+        fail JmespathError.parse(expr, start, "Unclosed ' delimiter: ${tail}")
+    }
+    let s: str = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail JmespathError.parse(expr, start, "Invalid UTF-8 in raw string literal"),
+    }
+    .Literal { value: .Str { value: move s } }
+}
+
+/// Lexes a backtick JSON literal `` `...` `` starting at `start`.
+/// Escaped backticks `` \` `` are unescaped to `` ` `` before strict RFC 8259 JSON decoding.
+priv fn scan_json_literal(expr: str, bytes: [u8], mut i: u64) -> Token fails { JmespathError } {
+    let start: u64 = i
+    let n: u64 = bytes.len()
+    i += 1u64
+    // Fast scan to detect whether any backslash exists before closing backtick.
+    let scan: u64 = i
+    while scan < n && bytes[scan] != '`' && bytes[scan] != '\\' {
+        scan += 1u64
+    }
+    if scan < n && bytes[scan] == '`' {
+        let json_bytes: [u8] = bytes[i..scan]
+        i = scan + 1u64
+        let val: std.json.Value = try {
+            std.json.Value.parse_bytes(json_bytes)?
+        } catch {
+            std.json.Bad { expected, .. } => {
+                let inner: view str = expr[(start + 1u64)..scan]
+                fail JmespathError.parse(expr, start, "Unable to parse literal JSON ${inner}: expected ${expected}")
+            },
+        }
+        return .Literal { value: move val }
+    }
+    // Slow path: handles `\\` and `\`` escapes cleanly before JSON decoding.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(scan - i + 16u64)
+    if scan > i {
+        buf.push_bytes(bytes[i..scan])
+    }
+    i = scan
+    let closed: bool = false
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '`' {
+            i += 1u64
+            closed = true
+            break
+        } else if b == '\\' {
+            if i + 1u64 >= n {
+                buf.push_byte('\\')
+                i += 1u64
+                break
+            }
+            let next_b: u8 = bytes[i + 1u64]
+            if next_b == '`' {
+                buf.push_byte('`')
+                i += 2u64
+            } else if next_b == '\\' {
+                buf.push_byte('\\')
+                buf.push_byte('\\')
+                i += 2u64
+            } else {
+                buf.push_byte('\\')
+                i += 1u64
+            }
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    if !closed {
+        let tail: view str = expr[start..n]
+        fail JmespathError.parse(expr, start, "Unclosed ` delimiter: ${tail}")
+    }
+    let val: std.json.Value = try {
+        std.json.Value.parse_bytes(buf.view_of())?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            fail JmespathError.parse(expr, start, "Unable to parse literal JSON: expected ${expected}")
+        },
+    }
+    .Literal { value: move val }
+}
+
+/// Tokenizes a JMESPath expression string into a vector of `SpannedToken`s ending with `Token.Eof`.
+pub fn tokenize(expr: str) -> Vec<SpannedToken> fails { JmespathError } {
+    let bytes: [u8] = expr
+    let n: u64 = bytes.len()
+    let cap: u64 = if n < 16u64 { 8u64 } else { n / 2u64 + 2u64 }
+    let tokens: Vec<SpannedToken> = Vec.with_capacity<SpannedToken>(cap)
+    let i: u64 = 0u64
+    while i < n {
+        let pos: u64 = i
+        let b: u8 = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+            continue
+        }
+        if is_ident_start(b) {
+            let tok: Token = scan_identifier(expr, bytes, mut i)
+            tokens.push(SpannedToken { offset: pos, token: move tok })
+            continue
+        }
+        if b == '.' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .Dot })
+            continue
+        }
+        if b == '[' {
+            i += 1u64
+            if i < n && bytes[i] == ']' {
+                i += 1u64
+                tokens.push(SpannedToken { offset: pos, token: .Flatten })
+            } else if i < n && bytes[i] == '?' {
+                i += 1u64
+                tokens.push(SpannedToken { offset: pos, token: .Filter })
+            } else {
+                tokens.push(SpannedToken { offset: pos, token: .Lbracket })
+            }
+            continue
+        }
+        if b == ']' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .Rbracket })
+            continue
+        }
+        if b == '*' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .Star })
+            continue
+        }
+        if b == '@' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .At })
+            continue
+        }
+        if b == '{' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .Lbrace })
+            continue
+        }
+        if b == '}' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .Rbrace })
+            continue
+        }
+        if b == '(' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .Lparen })
+            continue
+        }
+        if b == ')' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .Rparen })
+            continue
+        }
+        if b == ',' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .Comma })
+            continue
+        }
+        if b == ':' {
+            i += 1u64
+            tokens.push(SpannedToken { offset: pos, token: .Colon })
+            continue
+        }
+        if b == '|' {
+            i += 1u64
+            if i < n && bytes[i] == '|' {
+                i += 1u64
+                tokens.push(SpannedToken { offset: pos, token: .Or })
+            } else {
+                tokens.push(SpannedToken { offset: pos, token: .Pipe })
+            }
+            continue
+        }
+        if b == '&' {
+            i += 1u64
+            if i < n && bytes[i] == '&' {
+                i += 1u64
+                tokens.push(SpannedToken { offset: pos, token: .And })
+            } else {
+                tokens.push(SpannedToken { offset: pos, token: .Ampersand })
+            }
+            continue
+        }
+        if b == '=' {
+            i += 1u64
+            if i < n && bytes[i] == '=' {
+                i += 1u64
+                tokens.push(SpannedToken { offset: pos, token: .Eq })
+            } else {
+                fail JmespathError.parse(expr, pos, "'=' is not valid. Did you mean '=='?")
+            }
+            continue
+        }
+        if b == '>' {
+            i += 1u64
+            if i < n && bytes[i] == '=' {
+                i += 1u64
+                tokens.push(SpannedToken { offset: pos, token: .Gte })
+            } else {
+                tokens.push(SpannedToken { offset: pos, token: .Gt })
+            }
+            continue
+        }
+        if b == '<' {
+            i += 1u64
+            if i < n && bytes[i] == '=' {
+                i += 1u64
+                tokens.push(SpannedToken { offset: pos, token: .Lte })
+            } else {
+                tokens.push(SpannedToken { offset: pos, token: .Lt })
+            }
+            continue
+        }
+        if b == '!' {
+            i += 1u64
+            if i < n && bytes[i] == '=' {
+                i += 1u64
+                tokens.push(SpannedToken { offset: pos, token: .Ne })
+            } else {
+                tokens.push(SpannedToken { offset: pos, token: .Not })
+            }
+            continue
+        }
+        if b == '"' {
+            let tok: Token = scan_quoted_identifier(expr, bytes, mut i)?
+            tokens.push(SpannedToken { offset: pos, token: move tok })
+            continue
+        }
+        if b == '\'' {
+            let tok: Token = scan_raw_string(expr, bytes, mut i)?
+            tokens.push(SpannedToken { offset: pos, token: move tok })
+            continue
+        }
+        if b == '`' {
+            let tok: Token = scan_json_literal(expr, bytes, mut i)?
+            tokens.push(SpannedToken { offset: pos, token: move tok })
+            continue
+        }
+        if is_ascii_digit(b) {
+            let tok: Token = scan_positive_number(expr, bytes, mut i)?
+            tokens.push(SpannedToken { offset: pos, token: move tok })
+            continue
+        }
+        if b == '-' {
+            let tok: Token = scan_negative_number(expr, bytes, mut i)?
+            tokens.push(SpannedToken { offset: pos, token: move tok })
+            continue
+        }
+        let dec = std.text.decode_char(expr, pos)
+        let bad: str = if dec.len > 0u64 { std.text.from_scalar(dec.c) } else { "?" }
+        fail JmespathError.parse(expr, pos, "Invalid character: ${bad}")
+    }
+    tokens.push(SpannedToken { offset: n, token: .Eof })
+    tokens
+}

@@ -1,0 +1,498 @@
+/// Top-down operator precedence (Pratt) parser for JMESPath expressions.
+///
+/// Emits a flat-arena `Ast` with bounded recursion depth (`max_depth = 128`).
+namespace jmespath
+
+/// Maximum binding power of a token that stops a projection RHS.
+priv const PROJECTION_STOP: u64 = 10
+
+/// Pratt parser state building a contiguous flat-arena `Ast`.
+priv struct Parser {
+    priv expr: str,
+    priv tokens: Vec<SpannedToken>,
+    priv cursor: u64,
+    priv last_offset: u64,
+    priv depth: u64,
+    priv max_depth: u64,
+    priv nodes: Vec<AstNode>,
+    priv child_ids: Vec<NodeId>,
+    priv kvps: Vec<KeyValuePair>,
+    priv literals: Vec<std.json.Value>,
+}
+
+priv fn Parser.new(expr: str, move tokens: Vec<SpannedToken>, max_depth: u64) -> Parser {
+    let tok_len: u64 = tokens.len()
+    Parser {
+        expr: expr.clone(),
+        tokens: move tokens,
+        cursor: 0u64,
+        last_offset: 0u64,
+        depth: 0u64,
+        max_depth,
+        nodes: Vec.with_capacity<AstNode>(tok_len),
+        child_ids: Vec.new<NodeId>(),
+        kvps: Vec.new<KeyValuePair>(),
+        literals: Vec.new<std.json.Value>(),
+    }
+}
+
+@inline
+priv fn Parser.push_node(mut p: Parser, move node: AstNode) -> NodeId {
+    let idx: u32 = p.nodes.len().to_u32()
+    p.nodes.push(move node)
+    NodeId { index: idx }
+}
+
+@inline
+priv fn Parser.push_literal(mut p: Parser, move val: std.json.Value) -> u32 {
+    let idx: u32 = p.literals.len().to_u32()
+    p.literals.push(move val)
+    idx
+}
+
+@inline
+priv fn Parser.peek_token(p: Parser, lookahead: u64) -> view Token {
+    let idx: u64 = p.cursor + lookahead
+    if idx < p.tokens.len() {
+        p.tokens[idx].token
+    } else {
+        p.tokens[p.tokens.len() - 1u64].token
+    }
+}
+
+@inline
+priv fn Parser.peek_offset(p: Parser, lookahead: u64) -> u64 {
+    let idx: u64 = p.cursor + lookahead
+    if idx < p.tokens.len() {
+        p.tokens[idx].offset
+    } else {
+        p.expr.len()
+    }
+}
+
+@inline
+priv fn Parser.peek_lbp(p: Parser) -> u64 {
+    p.peek_token(0u64).lbp()
+}
+
+/// Consumes and returns the current token's `(offset, token)`, taking ownership without cloning
+/// by replacing the consumed slot with `Token.Eof`.
+@inline
+priv fn Parser.advance(mut p: Parser) -> (u64, Token) {
+    if p.cursor < p.tokens.len() {
+        let idx: u64 = p.cursor
+        p.cursor += 1u64
+        let off: u64 = p.tokens[idx].offset
+        p.last_offset = off
+        let taken: SpannedToken = std.Vec.replace(mut p.tokens, idx, SpannedToken { offset: off, token: .Eof }) ?? SpannedToken { offset: off, token: .Eof }
+        (taken.offset, move taken.token)
+    } else {
+        (p.last_offset, .Eof)
+    }
+}
+
+priv fn Parser.err_at(p: Parser, off: u64, tok: Token, msg: str) -> JmespathError {
+    JmespathError.parse(p.expr, off, "${msg} -- found ${tok.label()}")
+}
+
+priv fn Parser.err_peek(p: Parser, msg: str) -> JmespathError {
+    let off: u64 = p.peek_offset(0u64)
+    let lbl: str = p.peek_token(0u64).label()
+    JmespathError.parse(p.expr, off, "${msg} -- found ${lbl}")
+}
+
+priv fn Parser.enter_depth(mut p: Parser, off: u64) fails { JmespathError } {
+    if p.depth >= p.max_depth {
+        fail JmespathError.parse(p.expr, off, "Maximum expression nesting depth exceeded (limit ${p.max_depth})")
+    }
+    p.depth += 1u64
+}
+
+@inline
+priv fn Parser.leave_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+/// Parses an expression with right binding power `rbp`.
+priv fn Parser.parse_expr(mut p: Parser, rbp: u64) -> NodeId fails { JmespathError } {
+    p.enter_depth(p.peek_offset(0u64))?
+    let left: NodeId = try {
+        let l: NodeId = p.parse_nud()?
+        while rbp < p.peek_lbp() {
+            l = p.parse_led(l)?
+        }
+        l
+    } catch {
+        e => {
+            p.leave_depth()
+            fail e
+        },
+    }
+    p.leave_depth()
+    left
+}
+
+/// Prefix / null-denotation parsing.
+priv fn Parser.parse_nud(mut p: Parser) -> NodeId fails { JmespathError } {
+    let (offset, token) = p.advance()
+    match move token {
+        .At => p.push_node(.Identity { offset }),
+        .Identifier { value } => p.push_node(.Field { offset, name: move value }),
+        .QuotedIdentifier { value } => {
+            if p.peek_token(0u64) is .Lparen {
+                fail p.err_peek("Quoted strings can't be a function name")
+            }
+            p.push_node(.Field { offset, name: move value })
+        },
+        .Star => {
+            let ident: NodeId = p.push_node(.Identity { offset })
+            p.parse_wildcard_values(ident)?
+        },
+        .Literal { value } => {
+            let lit_idx: u32 = p.push_literal(move value)
+            p.push_node(.Literal { offset, lit_idx })
+        },
+        .Lbracket => {
+            let is_idx_or_slice: bool = p.peek_token(0u64) is .Number { .. } | .Colon
+            if is_idx_or_slice {
+                p.parse_index()?
+            } else if (p.peek_token(0u64) is .Star) && (p.peek_token(1u64) is .Rbracket) {
+                let _ = p.advance()
+                let ident: NodeId = p.push_node(.Identity { offset })
+                p.parse_wildcard_index(ident)?
+            } else {
+                p.parse_multi_list(offset)?
+            }
+        },
+        .Flatten => {
+            let ident: NodeId = p.push_node(.Identity { offset })
+            p.parse_flatten(ident)?
+        },
+        .Lbrace => {
+            let local_kvps: Vec<KeyValuePair> = Vec.new<KeyValuePair>()
+            loop {
+                local_kvps.push(p.parse_kvp()?)
+                let (delim_off, delim) = p.advance()
+                match delim {
+                    .Rbrace => break,
+                    .Comma => continue,
+                    other => fail p.err_at(delim_off, other, "Expected '}' or ','"),
+                }
+            }
+            let start: u32 = p.kvps.len().to_u32()
+            let count: u32 = local_kvps.len().to_u32()
+            for kv in move local_kvps {
+                p.kvps.push(move kv)
+            }
+            p.push_node(.MultiHash { offset, start, len: count })
+        },
+        .Ampersand => {
+            let rhs: NodeId = p.parse_expr(0u64)?
+            p.push_node(.Expref { offset, node: rhs })
+        },
+        .Not => {
+            let inner: NodeId = p.parse_expr(LBP_NOT)?
+            p.push_node(.Not { offset, node: inner })
+        },
+        .Filter => {
+            let ident: NodeId = p.push_node(.Identity { offset })
+            p.parse_filter(ident)?
+        },
+        .Lparen => {
+            let inner: NodeId = p.parse_expr(0u64)?
+            let (close_off, close_tok) = p.advance()
+            match close_tok {
+                .Rparen => inner,
+                other => fail p.err_at(close_off, other, "Expected ')' to close '('"),
+            }
+        },
+        other => fail p.err_at(offset, other, "Unexpected nud token"),
+    }
+}
+
+/// Infix / left-denotation parsing.
+priv fn Parser.parse_led(mut p: Parser, left: NodeId) -> NodeId fails { JmespathError } {
+    let (offset, token) = p.advance()
+    match move token {
+        .Dot => {
+            if p.peek_token(0u64) is .Star {
+                let _ = p.advance()
+                p.parse_wildcard_values(left)?
+            } else {
+                let rhs: NodeId = p.parse_dot(LBP_DOT)?
+                p.push_node(.Subexpr { offset, lhs: left, rhs })
+            }
+        },
+        .Lbracket => {
+            let next_kind: u8 = match p.peek_token(0u64) {
+                .Number { .. } | .Colon => 1u8,
+                .Star => 2u8,
+                _ => 0u8,
+            }
+            if next_kind == 1u8 {
+                let rhs: NodeId = p.parse_index()?
+                p.push_node(.Subexpr { offset, lhs: left, rhs })
+            } else if next_kind == 2u8 {
+                let _ = p.advance()
+                p.parse_wildcard_index(left)?
+            } else {
+                fail p.err_peek("Expected number, ':', or '*'")
+            }
+        },
+        .Or => {
+            let rhs: NodeId = p.parse_expr(LBP_OR)?
+            p.push_node(.Or { offset, lhs: left, rhs })
+        },
+        .And => {
+            let rhs: NodeId = p.parse_expr(LBP_AND)?
+            p.push_node(.And { offset, lhs: left, rhs })
+        },
+        .Pipe => {
+            let rhs: NodeId = p.parse_expr(LBP_PIPE)?
+            p.push_node(.Pipe { offset, lhs: left, rhs })
+        },
+        .Lparen => {
+            let fn_name: Option<str> = match p.nodes[left.index.to_u64()] {
+                .Field { name, .. } => .Some(name.clone()),
+                _ => .None,
+            }
+            let .Some(name) = fn_name else {
+                fail p.err_peek("Invalid function name")
+            }
+            let local_args: Vec<NodeId> = p.parse_list_rparen()?
+            let start: u32 = p.child_ids.len().to_u32()
+            let count: u32 = local_args.len().to_u32()
+            for a in move local_args {
+                p.child_ids.push(a)
+            }
+            p.push_node(.Function { offset, name: move name, args_start: start, args_len: count })
+        },
+        .Flatten => p.parse_flatten(left)?,
+        .Filter => p.parse_filter(left)?,
+        .Eq => p.parse_comparator(offset, .Equal, left)?,
+        .Ne => p.parse_comparator(offset, .NotEqual, left)?,
+        .Gt => p.parse_comparator(offset, .GreaterThan, left)?,
+        .Gte => p.parse_comparator(offset, .GreaterThanEqual, left)?,
+        .Lt => p.parse_comparator(offset, .LessThan, left)?,
+        .Lte => p.parse_comparator(offset, .LessThanEqual, left)?,
+        other => fail p.err_at(offset, other, "Unexpected led token"),
+    }
+}
+
+priv fn Parser.parse_kvp(mut p: Parser) -> KeyValuePair fails { JmespathError } {
+    let (key_off, key_tok) = p.advance()
+    let key: str = match move key_tok {
+        .Identifier { value } => move value,
+        .QuotedIdentifier { value } => move value,
+        other => fail p.err_at(key_off, other, "Expected Field to start key value pair"),
+    }
+    if !(p.peek_token(0u64) is .Colon) {
+        fail p.err_peek("Expected ':' to follow key")
+    }
+    let _ = p.advance()
+    let val: NodeId = p.parse_expr(0u64)?
+    KeyValuePair { key: move key, value: val }
+}
+
+priv fn Parser.parse_filter(mut p: Parser, lhs: NodeId) -> NodeId fails { JmespathError } {
+    let pred: NodeId = p.parse_expr(0u64)?
+    let (close_off, close_tok) = p.advance()
+    match close_tok {
+        .Rbracket => {
+            let rhs: NodeId = p.projection_rhs(LBP_FILTER)?
+            let cond: NodeId = p.push_node(.Condition { offset: p.last_offset, predicate: pred, then_node: rhs })
+            p.push_node(.Projection { offset: p.last_offset, lhs, rhs: cond })
+        },
+        other => fail p.err_at(close_off, other, "Expected ']'"),
+    }
+}
+
+priv fn Parser.parse_flatten(mut p: Parser, lhs: NodeId) -> NodeId fails { JmespathError } {
+    let rhs: NodeId = p.projection_rhs(LBP_FLATTEN)?
+    let flat: NodeId = p.push_node(.Flatten { offset: p.last_offset, node: lhs })
+    p.push_node(.Projection { offset: p.last_offset, lhs: flat, rhs })
+}
+
+priv fn Parser.parse_comparator(mut p: Parser, offset: u64, cmp: Comparator, lhs: NodeId) -> NodeId fails { JmespathError } {
+    let rhs: NodeId = p.parse_expr(LBP_CMP)?
+    p.push_node(.Comparison { offset, comparator: cmp, lhs, rhs })
+}
+
+priv fn Parser.parse_dot(mut p: Parser, lbp: u64) -> NodeId fails { JmespathError } {
+    let kind: u8 = match p.peek_token(0u64) {
+        .Lbracket => 1u8,
+        .Identifier { .. } | .QuotedIdentifier { .. } | .Star | .Lbrace | .Ampersand => 2u8,
+        _ => 0u8,
+    }
+    if kind == 1u8 {
+        let (off, _) = p.advance()
+        p.parse_multi_list(off)?
+    } else if kind == 2u8 {
+        p.parse_expr(lbp)?
+    } else {
+        fail p.err_peek("Expected identifier, '*', '{', '[', '&', or '[?'")
+    }
+}
+
+priv fn Parser.projection_rhs(mut p: Parser, lbp: u64) -> NodeId fails { JmespathError } {
+    let next_lbp: u64 = p.peek_lbp()
+    let mode: u8 = match p.peek_token(0u64) {
+        .Dot => 1u8,
+        .Lbracket | .Filter => 2u8,
+        _ => if next_lbp < PROJECTION_STOP { 3u8 } else { 0u8 },
+    }
+    if mode == 1u8 {
+        let _ = p.advance()
+        p.parse_dot(lbp)?
+    } else if mode == 2u8 {
+        p.parse_expr(lbp)?
+    } else if mode == 3u8 {
+        p.push_node(.Identity { offset: p.last_offset })
+    } else {
+        fail p.err_peek("Expected '.', '[', or '[?'")
+    }
+}
+
+priv fn Parser.parse_wildcard_index(mut p: Parser, lhs: NodeId) -> NodeId fails { JmespathError } {
+    let (close_off, close_tok) = p.advance()
+    match close_tok {
+        .Rbracket => {
+            let rhs: NodeId = p.projection_rhs(LBP_STAR)?
+            p.push_node(.Projection { offset: p.last_offset, lhs, rhs })
+        },
+        other => fail p.err_at(close_off, other, "Expected ']' for wildcard index"),
+    }
+}
+
+priv fn Parser.parse_wildcard_values(mut p: Parser, lhs: NodeId) -> NodeId fails { JmespathError } {
+    let rhs: NodeId = p.projection_rhs(LBP_STAR)?
+    let obj_vals: NodeId = p.push_node(.ObjectValues { offset: p.last_offset, node: lhs })
+    p.push_node(.Projection { offset: p.last_offset, lhs: obj_vals, rhs })
+}
+
+priv fn Parser.parse_index(mut p: Parser) -> NodeId fails { JmespathError } {
+    let p0: Option<i32> = .None
+    let p1: Option<i32> = .None
+    let p2: Option<i32> = .None
+    let pos: u64 = 0u64
+    loop {
+        let (tok_off, tok) = p.advance()
+        match tok {
+            .Number { value } => {
+                if pos == 0u64 {
+                    p0 = .Some(value)
+                } else if pos == 1u64 {
+                    p1 = .Some(value)
+                } else {
+                    p2 = .Some(value)
+                }
+                if !(p.peek_token(0u64) is .Colon | .Rbracket) {
+                    fail p.err_peek("Expected ':', or ']'")
+                }
+            },
+            .Rbracket => break,
+            .Colon => {
+                if pos >= 2u64 {
+                    fail p.err_at(tok_off, .Colon, "Too many colons in slice expr")
+                }
+                pos += 1u64
+                if !(p.peek_token(0u64) is .Number { .. } | .Colon | .Rbracket) {
+                    fail p.err_peek("Expected number, ':', or ']'")
+                }
+            },
+            other => fail p.err_at(tok_off, other, "Expected number, ':', or ']'"),
+        }
+    }
+    if pos == 0u64 {
+        let .Some(idx) = p0 else {
+            fail JmespathError.parse(p.expr, p.last_offset, "Expected index number")
+        }
+        p.push_node(.Index { offset: p.last_offset, idx })
+    } else {
+        let slice_node: NodeId = p.push_node(.Slice {
+            offset: p.last_offset,
+            start: p0,
+            stop: p1,
+            step: p2 ?? 1i32,
+        })
+        let rhs: NodeId = p.projection_rhs(LBP_STAR)?
+        p.push_node(.Projection { offset: p.last_offset, lhs: slice_node, rhs })
+    }
+}
+
+priv fn Parser.parse_multi_list(mut p: Parser, offset: u64) -> NodeId fails { JmespathError } {
+    let local_elems: Vec<NodeId> = p.parse_list_rbracket()?
+    if local_elems.len() == 0u64 {
+        fail JmespathError.parse(p.expr, offset, "Multi-select list cannot be empty")
+    }
+    let start: u32 = p.child_ids.len().to_u32()
+    let count: u32 = local_elems.len().to_u32()
+    for e in move local_elems {
+        p.child_ids.push(e)
+    }
+    p.push_node(.MultiList { offset, start, len: count })
+}
+
+priv fn Parser.parse_list_rbracket(mut p: Parser) -> Vec<NodeId> fails { JmespathError } {
+    let items: Vec<NodeId> = Vec.new<NodeId>()
+    while !(p.peek_token(0u64) is .Rbracket) {
+        if p.peek_token(0u64) is .Eof {
+            fail p.err_peek("Expected ']' to close multi-select list")
+        }
+        items.push(p.parse_expr(0u64)?)
+        if p.peek_token(0u64) is .Comma {
+            let _ = p.advance()
+            if p.peek_token(0u64) is .Rbracket {
+                fail p.err_peek("invalid token after ','")
+            }
+        } else if !(p.peek_token(0u64) is .Rbracket) {
+            fail p.err_peek("Expected ',' or ']'")
+        }
+    }
+    let _ = p.advance()
+    items
+}
+
+priv fn Parser.parse_list_rparen(mut p: Parser) -> Vec<NodeId> fails { JmespathError } {
+    let items: Vec<NodeId> = Vec.new<NodeId>()
+    while !(p.peek_token(0u64) is .Rparen) {
+        if p.peek_token(0u64) is .Eof {
+            fail p.err_peek("Expected ')' to close function argument list")
+        }
+        items.push(p.parse_expr(0u64)?)
+        if p.peek_token(0u64) is .Comma {
+            let _ = p.advance()
+            if p.peek_token(0u64) is .Rparen {
+                fail p.err_peek("invalid token after ','")
+            }
+        } else if !(p.peek_token(0u64) is .Rparen) {
+            fail p.err_peek("Expected ',' or ')'")
+        }
+    }
+    let _ = p.advance()
+    items
+}
+
+/// Parses a JMESPath expression string into a flat-arena `Ast` with custom `max_depth`.
+pub fn parse_with_depth(expr: str, max_depth: u64) -> Ast fails { JmespathError } {
+    let tokens: Vec<SpannedToken> = tokenize(expr)?
+    let p: Parser = Parser.new(expr, move tokens, max_depth)
+    let root: NodeId = p.parse_expr(0u64)?
+    if !(p.peek_token(0u64) is .Eof) {
+        fail p.err_peek("Did not parse the complete expression")
+    }
+    Ast {
+        nodes: move p.nodes,
+        child_ids: move p.child_ids,
+        kvps: move p.kvps,
+        literals: move p.literals,
+        root,
+    }
+}
+
+/// Parses a JMESPath expression string into a flat-arena `Ast` (`max_depth = 128`).
+pub fn parse(expr: str) -> Ast fails { JmespathError } {
+    parse_with_depth(expr, DEFAULT_MAX_DEPTH)?
+}

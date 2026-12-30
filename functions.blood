@@ -1,0 +1,1265 @@
+/// Custom function extension service, argument validation helpers, and all 26 JMESPath built-in functions.
+///
+/// Built-in functions accept AST argument `NodeId` slices directly so view-path arguments
+/// (like `length(items)`, `sum(numbers)`, `sort_by(people, &age)`, `keys(obj)`) are read
+/// zero-copy from the input `std.json.Value` without cloning the argument container first.
+namespace jmespath
+
+/// Service for user-defined custom JMESPath functions.
+///
+/// Provide a custom `layer` via `provide { MyFunctions } { expr.search_with_custom(doc)? }`
+/// to register domain-specific functions. Return `.Some(val)` when the function name is
+/// handled, `.None` to fall back to `RuntimeError.UnknownFunction`, or `fail` with any
+/// `RuntimeError` (e.g., `NotEnoughArguments`, `TooManyArguments`, `InvalidType`, `InvalidValue`).
+pub service CustomFunctions {
+    fn call(name: str, args: [std.json.Value]) -> Option<std.json.Value> fails { RuntimeError };
+}
+
+/// Zero-cost default layer with no custom functions registered.
+pub layer NoCustomFunctions: CustomFunctions {
+    fn call(_name: str, _args: [std.json.Value]) -> Option<std.json.Value> fails { RuntimeError } {
+        .None
+    }
+}
+
+/// Argument type specification used for validating JMESPath function signatures.
+@derive(std.Eq, std.Show)
+pub enum ArgumentType {
+    Any,
+    Null,
+    String,
+    Number,
+    Bool,
+    Object,
+    Array,
+    Expref,
+    /// Array where every element must be a number (`array[number]`).
+    ArrayNumber,
+    /// Array where every element must be a string (`array[string]`).
+    ArrayString,
+    /// Union of multiple allowed `ArgumentType`s.
+    Union { pub types: Vec<ArgumentType> },
+}
+
+/// Returns the JMESPath specification name of an `ArgumentType`.
+pub fn ArgumentType.format(t: ArgumentType) -> str {
+    match t {
+        .Any => "any",
+        .Null => "null",
+        .String => "string",
+        .Number => "number",
+        .Bool => "boolean",
+        .Object => "object",
+        .Array => "array",
+        .Expref => "expref",
+        .ArrayNumber => "array[number]",
+        .ArrayString => "array[string]",
+        .Union { types } => {
+            let out: str = ""
+            for i in 0u64..types.len() {
+                if i > 0u64 {
+                    out.push("|")
+                }
+                out.push(types[i].format())
+            }
+            out
+        },
+    }
+}
+
+/// Checks whether a `std.json.Value` satisfies `t`.
+pub fn ArgumentType.matches_json(t: ArgumentType, v: std.json.Value) -> bool {
+    match t {
+        .Any => true,
+        .Null => v is .Null,
+        .String => v is .Str { .. },
+        .Number => v is .Number { .. },
+        .Bool => v is .Bool { .. },
+        .Object => v is .Object { .. },
+        .Array => v is .List { .. },
+        .Expref => false,
+        .ArrayNumber => match v {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if !(items.get(i) is .Number { .. }) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .ArrayString => match v {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if !(items.get(i) is .Str { .. }) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Union { types } => {
+            for i in 0u64..types.len() {
+                if types[i].matches_json(v) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Validates function argument count for custom or built-in functions.
+/// If `variadic` is `true`, requires `actual >= expected`; otherwise `actual == expected`.
+@inline
+pub fn check_arity(actual: u64, expected: u64, variadic: bool) fails { RuntimeError } {
+    if actual < expected {
+        fail .NotEnoughArguments { expected, actual }
+    }
+    if !variadic && actual > expected {
+        fail .TooManyArguments { expected, actual }
+    }
+}
+
+/// Validates that `args` match `inputs` (and optional `variadic` type) for custom functions.
+pub fn validate_signature(
+    args: [std.json.Value],
+    inputs: [ArgumentType],
+    variadic: Option<ArgumentType>,
+) fails { RuntimeError } {
+    check_arity(args.len(), inputs.len(), variadic is .Some(_))?
+    for i in 0u64..args.len() {
+        let ok: bool = if i < inputs.len() {
+            inputs[i].matches_json(args[i])
+        } else {
+            match variadic {
+                .Some(vt) => vt.matches_json(args[i]),
+                .None => true,
+            }
+        }
+        if !ok {
+            let exp: str = if i < inputs.len() {
+                inputs[i].format()
+            } else {
+                match variadic {
+                    .Some(vt) => vt.format(),
+                    .None => "any",
+                }
+            }
+            fail .InvalidType {
+                expected: move exp,
+                actual: value_type(args[i]).as_str(),
+                position: i,
+            }
+        }
+    }
+}
+
+/// Helper: raises `RuntimeError.InvalidType` for argument `position`.
+@inline
+priv fn err_invalid_type(expected: str, actual: JmespathType, position: u64) -> RuntimeError {
+    .InvalidType { expected: expected.clone(), actual: actual.as_str(), position }
+}
+
+/// Returns the inner `NodeId` if `arg_id` is an `AstNode.Expref`, else `.None`.
+@inline
+priv fn unwrap_expref_arg(ast: Ast, arg_id: NodeId) -> Option<NodeId> {
+    match ast.nodes[arg_id.index.to_u64()] {
+        .Expref { node, .. } => .Some(node),
+        _ => .None,
+    }
+}
+
+/// Evaluates an argument `NodeId` that may be an `Expref` or a JSON value, failing if an
+/// unexpected `Expref` is passed where a JSON value is expected (with the exact expected type).
+priv fn eval_arg_json(
+    source: str,
+    ast: Ast,
+    offset: u64,
+    arg_id: NodeId,
+    expected: str,
+    pos: u64,
+    cur: std.json.Value,
+    depth: u64,
+    max_depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    if ast.nodes[arg_id.index.to_u64()] is .Expref { .. } {
+        fail JmespathError.runtime(source, offset, err_invalid_type(expected, .Expref, pos))
+    }
+    eval_owned(source, ast, arg_id, cur, depth, max_depth)?
+}
+
+/// Validates that `v` is `array[number]` at `position`.
+priv fn require_number_array_val(v: std.json.Value, position: u64) fails { RuntimeError } {
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if !(items.get(i) is .Number { .. }) {
+                    fail err_invalid_type("array[number]", .Array, position)
+                }
+            }
+        },
+        _ => fail err_invalid_type("array[number]", value_type(v), position),
+    }
+}
+
+/// Validates that `v` is `array[string]` at `position`.
+priv fn require_string_array_val(v: std.json.Value, position: u64) fails { RuntimeError } {
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if !(items.get(i) is .Str { .. }) {
+                    fail err_invalid_type("array[string]", .Array, position)
+                }
+            }
+        },
+        _ => fail err_invalid_type("array[string]", value_type(v), position),
+    }
+}
+
+/// Classifies `v` for `min` / `max` / `sort`:
+/// `0` = empty array, `1` = `array[number]`, `2` = `array[string]`, else fails `InvalidType`.
+priv fn classify_sortable_val(v: std.json.Value, position: u64) -> u8 fails { RuntimeError } {
+    match v {
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return 0u8
+            }
+            let first = items.get(0u64)
+            if first is .Number { .. } {
+                for i in 1u64..n {
+                    if !(items.get(i) is .Number { .. }) {
+                        fail err_invalid_type("array[string]|array[number]", .Array, position)
+                    }
+                }
+                1u8
+            } else if first is .Str { .. } {
+                for i in 1u64..n {
+                    if !(items.get(i) is .Str { .. }) {
+                        fail err_invalid_type("array[string]|array[number]", .Array, position)
+                    }
+                }
+                2u8
+            } else {
+                fail err_invalid_type("array[string]|array[number]", .Array, position)
+            }
+        },
+        _ => fail err_invalid_type("array[string]|array[number]", value_type(v), position),
+    }
+}
+
+/// Key + original index pair for stable sorting on numeric keys.
+@derive(Copy)
+priv struct NumSortKey {
+    priv val: f64,
+    priv idx: u64,
+}
+
+/// Key + original index pair for stable sorting on string keys.
+priv struct StrSortKey {
+    priv val: str,
+    priv idx: u64,
+}
+
+/// Reverses a UTF-8 string by Unicode scalar values, with a byte-level fast path for pure ASCII.
+priv fn reverse_utf8_str(s: str) -> str from {} {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n <= 1u64 {
+        return std.text.concat("", s)
+    }
+    let all_ascii: bool = for i in 0u64..n {
+        if b[i] >= 0x80u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_ascii {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        let j: u64 = n
+        while j > 0u64 {
+            j -= 1u64
+            out.push_byte(b[j])
+        }
+        return try { out.to_str()? } catch { std.Malformed { .. } => std.text.concat("", s) }
+    }
+    let scalars: Vec<std.text.Char> = Vec.with_capacity<std.text.Char>(n)
+    for cp in s.chars() {
+        scalars.push(cp)
+    }
+    let out_str: str = std.text.with_capacity(n)
+    let k: u64 = scalars.len()
+    while k > 0u64 {
+        k -= 1u64
+        std.text.push_char(mut out_str, scalars[k])
+    }
+    out_str
+}
+
+/// Counts Unicode scalar values in UTF-8 string `s`.
+@inline
+priv fn count_codepoints(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let count: u64 = 0u64
+    for i in 0u64..n {
+        if (b[i] & 0xc0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Parses `s` strictly as an RFC 8259 JSON number (no leading/trailing whitespace).
+priv fn parse_strict_json_number(s: str) -> Option<std.json.Value> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let first: u8 = b[0]
+    if first != '-' && (first < '0' || first > '9') {
+        return .None
+    }
+    let last: u8 = b[n - 1u64]
+    if last < '0' || last > '9' {
+        return .None
+    }
+    try {
+        let num: std.json.Number = std.json.decode<std.json.Number>(s)?
+        .Some(.Number { value: move num })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure JSON value kernels (operate on borrowed `std.json.Value` with 0 copy)
+// ---------------------------------------------------------------------------
+
+priv fn kernel_abs(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match v {
+        .Number { value } => match parse_fast_i64(value.text) {
+            .Some(iv) => std.json.Value.from_i64(if iv < 0i64 { 0i64 - iv } else { iv }),
+            .None => match number_to_f64(value.text) {
+                .Some(fv) => value_from_f64_clean(f64_abs(fv)),
+                .None => fail .InvalidValue { message: "number is not a finite f64" },
+            },
+        },
+        _ => fail err_invalid_type("number", value_type(v), 0u64),
+    }
+}
+
+priv fn kernel_avg(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    require_number_array_val(v, 0u64)?
+    match v {
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return .Null
+            }
+            let sum: f64 = 0.0
+            for i in 0u64..n {
+                match items.get(i) {
+                    .Number { value } => match number_to_f64(value.text) {
+                        .Some(fv) => sum += fv,
+                        .None => fail .InvalidValue { message: "number is not a finite f64" },
+                    },
+                    _ => (),
+                }
+            }
+            let avg_val: f64 = sum / n.to_f64()
+            if !std.f64.is_finite(avg_val) {
+                fail .InvalidValue { message: "average overflowed finite f64" }
+            }
+            value_from_f64_clean(avg_val)
+        },
+        _ => .Null,
+    }
+}
+
+priv fn kernel_ceil(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match v {
+        .Number { value } => match number_to_f64(value.text) {
+            .Some(fv) => value_from_f64_int_pref(std.f64.ceil(fv)),
+            .None => fail .InvalidValue { message: "number is not a finite f64" },
+        },
+        _ => fail err_invalid_type("number", value_type(v), 0u64),
+    }
+}
+
+priv fn kernel_floor(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match v {
+        .Number { value } => match number_to_f64(value.text) {
+            .Some(fv) => value_from_f64_int_pref(std.f64.floor(fv)),
+            .None => fail .InvalidValue { message: "number is not a finite f64" },
+        },
+        _ => fail err_invalid_type("number", value_type(v), 0u64),
+    }
+}
+
+priv fn kernel_contains(haystack: std.json.Value, needle: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match haystack {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if json_equal(items.get(i), needle) {
+                    return .Bool { value: true }
+                }
+            }
+            .Bool { value: false }
+        },
+        .Str { value: subj } => match needle {
+            .Str { value: sub } => .Bool { value: subj.contains(sub) },
+            _ => .Bool { value: false },
+        },
+        _ => fail err_invalid_type("string|array", value_type(haystack), 0u64),
+    }
+}
+
+priv fn kernel_starts_with(subject: std.json.Value, prefix: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    let s: view str = match subject {
+        .Str { value } => value,
+        _ => fail err_invalid_type("string", value_type(subject), 0u64),
+    }
+    let p: view str = match prefix {
+        .Str { value } => value,
+        _ => fail err_invalid_type("string", value_type(prefix), 1u64),
+    }
+    .Bool { value: s.starts_with(p) }
+}
+
+priv fn kernel_ends_with(subject: std.json.Value, suffix: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    let s: view str = match subject {
+        .Str { value } => value,
+        _ => fail err_invalid_type("string", value_type(subject), 0u64),
+    }
+    let p: view str = match suffix {
+        .Str { value } => value,
+        _ => fail err_invalid_type("string", value_type(suffix), 1u64),
+    }
+    .Bool { value: s.ends_with(p) }
+}
+
+priv fn kernel_join(glue_val: std.json.Value, list_val: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    let glue: view str = match glue_val {
+        .Str { value } => value,
+        _ => fail err_invalid_type("string", value_type(glue_val), 0u64),
+    }
+    require_string_array_val(list_val, 1u64)?
+    match list_val {
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return .Str { value: "" }
+            }
+            let total: u64 = glue.len() * (n - 1u64)
+            for i in 0u64..n {
+                match items.get(i) {
+                    .Str { value } => total += value.len(),
+                    _ => (),
+                }
+            }
+            let out: str = std.text.with_capacity(total)
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push(glue)
+                }
+                match items.get(i) {
+                    .Str { value } => out.push(value),
+                    _ => (),
+                }
+            }
+            .Str { value: move out }
+        },
+        _ => .Str { value: "" },
+    }
+}
+
+priv fn kernel_keys(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match v {
+        .Object { keys, values } => {
+            let indices: Vec<u64> = unique_object_indices(keys, values)
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(indices.len())
+            for i in 0u64..indices.len() {
+                out.push(.Str { value: keys.get(indices[i]).clone() })
+            }
+            .List { items: move out }
+        },
+        _ => fail err_invalid_type("object", value_type(v), 0u64),
+    }
+}
+
+priv fn kernel_values(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match v {
+        .Object { keys, values } => {
+            let indices: Vec<u64> = unique_object_indices(keys, values)
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(indices.len())
+            for i in 0u64..indices.len() {
+                out.push(values.get(indices[i]).clone())
+            }
+            .List { items: move out }
+        },
+        _ => fail err_invalid_type("object", value_type(v), 0u64),
+    }
+}
+
+priv fn kernel_length(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match v {
+        .Str { value } => std.json.Value.from_u64(count_codepoints(value)),
+        .List { items } => std.json.Value.from_u64(items.len()),
+        .Object { keys, values } => std.json.Value.from_u64(unique_object_len(keys, values)),
+        _ => fail err_invalid_type("array|object|string", value_type(v), 0u64),
+    }
+}
+
+priv fn kernel_min_or_max(v: std.json.Value, is_max: bool) -> std.json.Value fails { RuntimeError } {
+    let kind: u8 = classify_sortable_val(v, 0u64)?
+    if kind == 0u8 {
+        return .Null
+    }
+    match v {
+        .List { items } => {
+            let best_idx: u64 = 0u64
+            let n: u64 = items.len()
+            if kind == 1u8 {
+                for i in 1u64..n {
+                    let ord: Ordering = match (items.get(i), items.get(best_idx)) {
+                        (.Number { value: a }, .Number { value: b }) => number_cmp(a.text, b.text),
+                        _ => Ordering.Equal,
+                    }
+                    if (is_max && (ord is Ordering.Greater)) || (!is_max && (ord is Ordering.Less)) {
+                        best_idx = i
+                    }
+                }
+            } else {
+                for i in 1u64..n {
+                    let ord: Ordering = match (items.get(i), items.get(best_idx)) {
+                        (.Str { value: a }, .Str { value: b }) => std.text.cmp(a, b),
+                        _ => Ordering.Equal,
+                    }
+                    if (is_max && (ord is Ordering.Greater)) || (!is_max && (ord is Ordering.Less)) {
+                        best_idx = i
+                    }
+                }
+            }
+            items.get(best_idx).clone()
+        },
+        _ => .Null,
+    }
+}
+
+priv fn kernel_reverse(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match v {
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(n)
+            let i: u64 = n
+            while i > 0u64 {
+                i -= 1u64
+                out.push(items.get(i).clone())
+            }
+            .List { items: move out }
+        },
+        .Str { value } => .Str { value: reverse_utf8_str(value) },
+        _ => fail err_invalid_type("array|string", value_type(v), 0u64),
+    }
+}
+
+priv fn kernel_sort(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    let kind: u8 = classify_sortable_val(v, 0u64)?
+    if kind == 0u8 {
+        return .List { items: std.buf.new<std.json.Value>() }
+    }
+    match v {
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(n)
+            if kind == 1u8 {
+                let keys: Vec<NumSortKey> = Vec.with_capacity<NumSortKey>(n)
+                for i in 0u64..n {
+                    let fv: f64 = match items.get(i) {
+                        .Number { value } => number_to_f64(value.text) ?? 0.0,
+                        _ => 0.0,
+                    }
+                    keys.push(NumSortKey { val: fv, idx: i })
+                }
+                keys.sort_by { (a: NumSortKey, b: NumSortKey) -> Ordering =>
+                    if a.val < b.val { Ordering.Less }
+                    else if a.val > b.val { Ordering.Greater }
+                    else if a.idx < b.idx { Ordering.Less }
+                    else if a.idx > b.idx { Ordering.Greater }
+                    else { Ordering.Equal }
+                }
+                for i in 0u64..n {
+                    out.push(items.get(keys[i].idx).clone())
+                }
+            } else {
+                let keys: Vec<StrSortKey> = Vec.with_capacity<StrSortKey>(n)
+                for i in 0u64..n {
+                    let sv: str = match items.get(i) {
+                        .Str { value } => value.clone(),
+                        _ => "",
+                    }
+                    keys.push(StrSortKey { val: move sv, idx: i })
+                }
+                keys.sort_by { (a: StrSortKey, b: StrSortKey) -> Ordering =>
+                    match std.text.cmp(a.val, b.val) {
+                        Ordering.Equal => if a.idx < b.idx { Ordering.Less } else if a.idx > b.idx { Ordering.Greater } else { Ordering.Equal },
+                        ord => ord,
+                    }
+                }
+                for i in 0u64..n {
+                    out.push(items.get(keys[i].idx).clone())
+                }
+            }
+            .List { items: move out }
+        },
+        _ => .List { items: std.buf.new<std.json.Value>() },
+    }
+}
+
+priv fn kernel_sum(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    require_number_array_val(v, 0u64)?
+    match v {
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return std.json.Value.from_i64(0i64)
+            }
+            let all_int: bool = true
+            let int_acc: i64 = 0i64
+            let limit: i64 = 4_000_000_000_000_000_000i64
+            for i in 0u64..n {
+                match items.get(i) {
+                    .Number { value } => match parse_fast_i64(value.text) {
+                        .Some(iv) => {
+                            if iv > limit || iv < (0i64 - limit) || int_acc > limit || int_acc < (0i64 - limit) {
+                                all_int = false
+                                break
+                            }
+                            int_acc += iv
+                        },
+                        .None => {
+                            all_int = false
+                            break
+                        },
+                    },
+                    _ => (),
+                }
+            }
+            if all_int {
+                return std.json.Value.from_i64(int_acc)
+            }
+            let sum: f64 = 0.0
+            for i in 0u64..n {
+                match items.get(i) {
+                    .Number { value } => match number_to_f64(value.text) {
+                        .Some(fv) => sum += fv,
+                        .None => fail .InvalidValue { message: "number is not a finite f64" },
+                    },
+                    _ => (),
+                }
+            }
+            if !std.f64.is_finite(sum) {
+                fail .InvalidValue { message: "sum overflowed finite f64" }
+            }
+            value_from_f64_clean(sum)
+        },
+        _ => std.json.Value.from_i64(0i64),
+    }
+}
+
+priv fn kernel_to_array(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => .List { items: items.clone() },
+        other => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.push(other.clone())
+            .List { items: move out }
+        },
+    }
+}
+
+priv fn kernel_to_number(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number { value } => .Number { value: value.clone() },
+        .Str { value } => parse_strict_json_number(value) ?? .Null,
+        _ => .Null,
+    }
+}
+
+priv fn kernel_to_string(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str { value } => .Str { value: value.clone() },
+        other => .Str { value: other.encode() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expref kernels (`map`, `max_by`, `min_by`, `sort_by`) over borrowed array
+// ---------------------------------------------------------------------------
+
+priv fn kernel_map_items(
+    source: str,
+    ast: Ast,
+    expr_node: NodeId,
+    items: buf<std.json.Value>,
+    depth: u64,
+    max_depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    let n: u64 = items.len()
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.reserve(n)
+    for i in 0u64..n {
+        out.push(eval_owned(source, ast, expr_node, items.get(i), depth, max_depth)?)
+    }
+    .List { items: move out }
+}
+
+priv fn kernel_min_or_max_by_items(
+    source: str,
+    ast: Ast,
+    offset: u64,
+    expr_node: NodeId,
+    items: buf<std.json.Value>,
+    is_max: bool,
+    depth: u64,
+    max_depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    let n: u64 = items.len()
+    if n == 0u64 {
+        return .Null
+    }
+    let first_val: std.json.Value = eval_owned(source, ast, expr_node, items.get(0u64), depth, max_depth)?
+    let entered_type: JmespathType = value_type(first_val)
+    if !(entered_type is .Number | .String) {
+        fail JmespathError.runtime(source, offset, .InvalidReturnType {
+            expected: "expression->number|expression->string",
+            actual: entered_type.as_str(),
+            position: 1u64,
+            invocation: 1u64,
+        })
+    }
+    let best_idx: u64 = 0u64
+    let best_key: std.json.Value = move first_val
+    for i in 1u64..n {
+        let mapped: std.json.Value = eval_owned(source, ast, expr_node, items.get(i), depth, max_depth)?
+        let mtype: JmespathType = value_type(mapped)
+        if mtype != entered_type {
+            fail JmespathError.runtime(source, offset, .InvalidReturnType {
+                expected: "expression->${entered_type.as_str()}",
+                actual: mtype.as_str(),
+                position: 1u64,
+                invocation: i,
+            })
+        }
+        let ord: Ordering = match (mapped, best_key) {
+            (.Number { value: a }, .Number { value: b }) => number_cmp(a.text, b.text),
+            (.Str { value: a }, .Str { value: b }) => std.text.cmp(a, b),
+            _ => Ordering.Equal,
+        }
+        if (is_max && (ord is Ordering.Greater)) || (!is_max && (ord is Ordering.Less)) {
+            best_idx = i
+            best_key = move mapped
+        }
+    }
+    items.get(best_idx).clone()
+}
+
+priv fn kernel_sort_by_items(
+    source: str,
+    ast: Ast,
+    offset: u64,
+    expr_node: NodeId,
+    items: buf<std.json.Value>,
+    depth: u64,
+    max_depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    let n: u64 = items.len()
+    if n == 0u64 {
+        return .List { items: std.buf.new<std.json.Value>() }
+    }
+    let first_val: std.json.Value = eval_owned(source, ast, expr_node, items.get(0u64), depth, max_depth)?
+    let first_type: JmespathType = value_type(first_val)
+    if !(first_type is .Number | .String) {
+        fail JmespathError.runtime(source, offset, .InvalidReturnType {
+            expected: "expression->string|expression->number",
+            actual: first_type.as_str(),
+            position: 1u64,
+            invocation: 1u64,
+        })
+    }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.reserve(n)
+    if first_type is .Number {
+        let keys: Vec<NumSortKey> = Vec.with_capacity<NumSortKey>(n)
+        let f0: f64 = match first_val {
+            .Number { value } => number_to_f64(value.text) ?? 0.0,
+            _ => 0.0,
+        }
+        keys.push(NumSortKey { val: f0, idx: 0u64 })
+        for i in 1u64..n {
+            let mapped: std.json.Value = eval_owned(source, ast, expr_node, items.get(i), depth, max_depth)?
+            let mtype: JmespathType = value_type(mapped)
+            if mtype != first_type {
+                fail JmespathError.runtime(source, offset, .InvalidReturnType {
+                    expected: "expression->${first_type.as_str()}",
+                    actual: mtype.as_str(),
+                    position: 1u64,
+                    invocation: i,
+                })
+            }
+            let fv: f64 = match mapped {
+                .Number { value } => number_to_f64(value.text) ?? 0.0,
+                _ => 0.0,
+            }
+            keys.push(NumSortKey { val: fv, idx: i })
+        }
+        keys.sort_by { (a: NumSortKey, b: NumSortKey) -> Ordering =>
+            if a.val < b.val { Ordering.Less }
+            else if a.val > b.val { Ordering.Greater }
+            else if a.idx < b.idx { Ordering.Less }
+            else if a.idx > b.idx { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+        for i in 0u64..n {
+            out.push(items.get(keys[i].idx).clone())
+        }
+    } else {
+        let keys: Vec<StrSortKey> = Vec.with_capacity<StrSortKey>(n)
+        let s0: str = match first_val {
+            .Str { value } => value.clone(),
+            _ => "",
+        }
+        keys.push(StrSortKey { val: move s0, idx: 0u64 })
+        for i in 1u64..n {
+            let mapped: std.json.Value = eval_owned(source, ast, expr_node, items.get(i), depth, max_depth)?
+            let mtype: JmespathType = value_type(mapped)
+            if mtype != first_type {
+                fail JmespathError.runtime(source, offset, .InvalidReturnType {
+                    expected: "expression->${first_type.as_str()}",
+                    actual: mtype.as_str(),
+                    position: 1u64,
+                    invocation: i,
+                })
+            }
+            let sv: str = match mapped {
+                .Str { value } => value.clone(),
+                _ => "",
+            }
+            keys.push(StrSortKey { val: move sv, idx: i })
+        }
+        keys.sort_by { (a: StrSortKey, b: StrSortKey) -> Ordering =>
+            match std.text.cmp(a.val, b.val) {
+                Ordering.Equal => if a.idx < b.idx { Ordering.Less } else if a.idx > b.idx { Ordering.Greater } else { Ordering.Equal },
+                ord => ord,
+            }
+        }
+        for i in 0u64..n {
+            out.push(items.get(keys[i].idx).clone())
+        }
+    }
+    .List { items: move out }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch: zero-copy view-path evaluation for 1-arg / 2-arg / variadic calls
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum UnaryOp {
+    Abs,
+    Avg,
+    Ceil,
+    Floor,
+    Keys,
+    Values,
+    Length,
+    Max,
+    Min,
+    Reverse,
+    Sort,
+    Sum,
+    ToArray,
+    ToNumber,
+    ToString,
+}
+
+@inline
+priv fn run_unary_op(op: UnaryOp, v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match op {
+        .Abs => kernel_abs(v)?,
+        .Avg => kernel_avg(v)?,
+        .Ceil => kernel_ceil(v)?,
+        .Floor => kernel_floor(v)?,
+        .Keys => kernel_keys(v)?,
+        .Values => kernel_values(v)?,
+        .Length => kernel_length(v)?,
+        .Max => kernel_min_or_max(v, true)?,
+        .Min => kernel_min_or_max(v, false)?,
+        .Reverse => kernel_reverse(v)?,
+        .Sort => kernel_sort(v)?,
+        .Sum => kernel_sum(v)?,
+        .ToArray => kernel_to_array(v),
+        .ToNumber => kernel_to_number(v),
+        .ToString => kernel_to_string(v),
+    }
+}
+
+@derive(Copy)
+priv enum BinaryOp {
+    Contains,
+    StartsWith,
+    EndsWith,
+    Join,
+}
+
+@inline
+priv fn run_binary_op(op: BinaryOp, a: std.json.Value, b: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match op {
+        .Contains => kernel_contains(a, b)?,
+        .StartsWith => kernel_starts_with(a, b)?,
+        .EndsWith => kernel_ends_with(a, b)?,
+        .Join => kernel_join(a, b)?,
+    }
+}
+
+/// Runs a 1-arg built-in kernel borrowing `arg0` directly when `arg0` is a view path.
+priv fn call_unary_builtin(
+    source: str,
+    ast: Ast,
+    offset: u64,
+    args_start: u64,
+    args_len: u64,
+    expected: str,
+    cur: std.json.Value,
+    depth: u64,
+    max_depth: u64,
+    op: UnaryOp,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    try { check_arity(args_len, 1u64, false)? } catch {
+        e => fail JmespathError.runtime(source, offset, move e),
+    }
+    let a0: NodeId = ast.child_ids[args_start]
+    if is_view_path(ast, a0) {
+        return try {
+            match eval_view_path(ast, a0, cur) {
+                .Some(v) => run_unary_op(op, v)?,
+                .None => run_unary_op(op, .Null)?,
+            }
+        } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+    }
+    let v0: std.json.Value = eval_arg_json(source, ast, offset, a0, expected, 0u64, cur, depth, max_depth)?
+    try { run_unary_op(op, v0)? } catch {
+        e => fail JmespathError.runtime(source, offset, move e),
+    }
+}
+
+/// Runs a 2-arg built-in kernel borrowing view-path arguments directly without cloning.
+priv fn call_binary_builtin(
+    source: str,
+    ast: Ast,
+    offset: u64,
+    args_start: u64,
+    args_len: u64,
+    exp0: str,
+    exp1: str,
+    cur: std.json.Value,
+    depth: u64,
+    max_depth: u64,
+    op: BinaryOp,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    try { check_arity(args_len, 2u64, false)? } catch {
+        e => fail JmespathError.runtime(source, offset, move e),
+    }
+    let a0: NodeId = ast.child_ids[args_start]
+    let a1: NodeId = ast.child_ids[args_start + 1u64]
+    let v0_view: bool = is_view_path(ast, a0)
+    let v1_view: bool = is_view_path(ast, a1)
+    if v0_view && v1_view {
+        let p0: Option<view std.json.Value> = eval_view_path(ast, a0, cur)
+        let p1: Option<view std.json.Value> = eval_view_path(ast, a1, cur)
+        return try {
+            match (p0, p1) {
+                (.Some(x), .Some(y)) => run_binary_op(op, x, y)?,
+                (.Some(x), .None) => run_binary_op(op, x, .Null)?,
+                (.None, .Some(y)) => run_binary_op(op, .Null, y)?,
+                (.None, .None) => run_binary_op(op, .Null, .Null)?,
+            }
+        } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+    }
+    if v0_view {
+        let p0: Option<view std.json.Value> = eval_view_path(ast, a0, cur)
+        let y: std.json.Value = eval_arg_json(source, ast, offset, a1, exp1, 1u64, cur, depth, max_depth)?
+        return try {
+            match p0 {
+                .Some(x) => run_binary_op(op, x, y)?,
+                .None => run_binary_op(op, .Null, y)?,
+            }
+        } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+    }
+    if v1_view {
+        let x: std.json.Value = eval_arg_json(source, ast, offset, a0, exp0, 0u64, cur, depth, max_depth)?
+        let p1: Option<view std.json.Value> = eval_view_path(ast, a1, cur)
+        return try {
+            match p1 {
+                .Some(y) => run_binary_op(op, x, y)?,
+                .None => run_binary_op(op, x, .Null)?,
+            }
+        } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+    }
+    let x: std.json.Value = eval_arg_json(source, ast, offset, a0, exp0, 0u64, cur, depth, max_depth)?
+    let y: std.json.Value = eval_arg_json(source, ast, offset, a1, exp1, 1u64, cur, depth, max_depth)?
+    try { run_binary_op(op, x, y)? } catch {
+        e => fail JmespathError.runtime(source, offset, move e),
+    }
+}
+
+/// Evaluates any JMESPath function call (all 26 built-ins + `CustomFunctions` service fallback).
+priv fn eval_function_call(
+    source: str,
+    ast: Ast,
+    offset: u64,
+    name: str,
+    args_start: u64,
+    args_len: u64,
+    cur: std.json.Value,
+    depth: u64,
+    max_depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    if name == "abs" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "number", cur, depth, max_depth, .Abs)?
+    }
+    if name == "avg" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[number]", cur, depth, max_depth, .Avg)?
+    }
+    if name == "ceil" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "number", cur, depth, max_depth, .Ceil)?
+    }
+    if name == "floor" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "number", cur, depth, max_depth, .Floor)?
+    }
+    if name == "keys" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "object", cur, depth, max_depth, .Keys)?
+    }
+    if name == "values" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "object", cur, depth, max_depth, .Values)?
+    }
+    if name == "length" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "array|object|string", cur, depth, max_depth, .Length)?
+    }
+    if name == "max" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[string]|array[number]", cur, depth, max_depth, .Max)?
+    }
+    if name == "min" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[string]|array[number]", cur, depth, max_depth, .Min)?
+    }
+    if name == "reverse" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "array|string", cur, depth, max_depth, .Reverse)?
+    }
+    if name == "sort" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[string]|array[number]", cur, depth, max_depth, .Sort)?
+    }
+    if name == "sum" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[number]", cur, depth, max_depth, .Sum)?
+    }
+    if name == "to_array" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "any", cur, depth, max_depth, .ToArray)?
+    }
+    if name == "to_number" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "any", cur, depth, max_depth, .ToNumber)?
+    }
+    if name == "to_string" {
+        return call_unary_builtin(source, ast, offset, args_start, args_len, "object|array|boolean|number|string|null", cur, depth, max_depth, .ToString)?
+    }
+    if name == "type" {
+        try { check_arity(args_len, 1u64, false)? } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+        let a0: NodeId = ast.child_ids[args_start]
+        if ast.nodes[a0.index.to_u64()] is .Expref { .. } {
+            return .Str { value: "expref" }
+        }
+        if is_view_path(ast, a0) {
+            let t: JmespathType = match eval_view_path(ast, a0, cur) {
+                .Some(v) => value_type(v),
+                .None => .Null,
+            }
+            return .Str { value: t.as_str() }
+        }
+        let v0: std.json.Value = eval_owned(source, ast, a0, cur, depth, max_depth)?
+        return .Str { value: value_type(v0).as_str() }
+    }
+    if name == "contains" {
+        try { check_arity(args_len, 2u64, false)? } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+        let a0: NodeId = ast.child_ids[args_start]
+        let a1: NodeId = ast.child_ids[args_start + 1u64]
+        if ast.nodes[a1.index.to_u64()] is .Expref { .. } {
+            let h: std.json.Value = eval_arg_json(source, ast, offset, a0, "string|array", 0u64, cur, depth, max_depth)?
+            if !(h is .List { .. } | .Str { .. }) {
+                fail JmespathError.runtime(source, offset, err_invalid_type("string|array", value_type(h), 0u64))
+            }
+            return .Bool { value: false }
+        }
+        return call_binary_builtin(source, ast, offset, args_start, args_len, "string|array", "any", cur, depth, max_depth, .Contains)?
+    }
+    if name == "starts_with" {
+        return call_binary_builtin(source, ast, offset, args_start, args_len, "string", "string", cur, depth, max_depth, .StartsWith)?
+    }
+    if name == "ends_with" {
+        return call_binary_builtin(source, ast, offset, args_start, args_len, "string", "string", cur, depth, max_depth, .EndsWith)?
+    }
+    if name == "join" {
+        return call_binary_builtin(source, ast, offset, args_start, args_len, "string", "array[string]", cur, depth, max_depth, .Join)?
+    }
+    if name == "merge" {
+        try { check_arity(args_len, 1u64, true)? } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+        let acc: ObjectAcc = ObjectAcc.new()
+        for i in 0u64..args_len {
+            let ai: NodeId = ast.child_ids[args_start + i]
+            if is_view_path(ast, ai) {
+                match eval_view_path(ast, ai, cur) {
+                    .Some(.Object { keys, values }) => {
+                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                        for j in 0u64..n {
+                            acc.set(keys.get(j).clone(), values.get(j).clone())
+                        }
+                    },
+                    .Some(other) => fail JmespathError.runtime(source, offset, err_invalid_type("object", value_type(other), i)),
+                    .None => fail JmespathError.runtime(source, offset, err_invalid_type("object", .Null, i)),
+                }
+            } else {
+                let v: std.json.Value = eval_arg_json(source, ast, offset, ai, "object", i, cur, depth, max_depth)?
+                match v {
+                    .Object { keys, values } => {
+                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                        for j in 0u64..n {
+                            acc.set(keys.get(j).clone(), values.get(j).clone())
+                        }
+                    },
+                    other => fail JmespathError.runtime(source, offset, err_invalid_type("object", value_type(other), i)),
+                }
+            }
+        }
+        return acc.finish()
+    }
+    if name == "not_null" {
+        try { check_arity(args_len, 1u64, true)? } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+        let found: Option<std.json.Value> = .None
+        for i in 0u64..args_len {
+            let ai: NodeId = ast.child_ids[args_start + i]
+            if is_view_path(ast, ai) {
+                if found is .None {
+                    match eval_view_path(ast, ai, cur) {
+                        .Some(v) => if !(v is .Null) { found = .Some(v.to_owned()) },
+                        .None => (),
+                    }
+                }
+            } else {
+                let v: std.json.Value = eval_arg_json(source, ast, offset, ai, "any", i, cur, depth, max_depth)?
+                if found is .None && !(v is .Null) {
+                    found = .Some(move v)
+                }
+            }
+        }
+        return found ?? .Null
+    }
+    if name == "map" {
+        try { check_arity(args_len, 2u64, false)? } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+        let a0: NodeId = ast.child_ids[args_start]
+        let a1: NodeId = ast.child_ids[args_start + 1u64]
+        let .Some(expr_node) = unwrap_expref_arg(ast, a0) else {
+            let bad0: std.json.Value = eval_owned(source, ast, a0, cur, depth, max_depth)?
+            fail JmespathError.runtime(source, offset, err_invalid_type("expref", value_type(bad0), 0u64))
+        }
+        if is_view_path(ast, a1) {
+            return match eval_view_path(ast, a1, cur) {
+                .Some(.List { items }) => kernel_map_items(source, ast, expr_node, items, depth, max_depth)?,
+                .Some(other) => fail JmespathError.runtime(source, offset, err_invalid_type("array", value_type(other), 1u64)),
+                .None => fail JmespathError.runtime(source, offset, err_invalid_type("array", .Null, 1u64)),
+            }
+        }
+        let arr: std.json.Value = eval_arg_json(source, ast, offset, a1, "array", 1u64, cur, depth, max_depth)?
+        return match arr {
+            .List { items } => kernel_map_items(source, ast, expr_node, items, depth, max_depth)?,
+            other => fail JmespathError.runtime(source, offset, err_invalid_type("array", value_type(other), 1u64)),
+        }
+    }
+    if name == "max_by" || name == "min_by" || name == "sort_by" {
+        try { check_arity(args_len, 2u64, false)? } catch {
+            e => fail JmespathError.runtime(source, offset, move e),
+        }
+        let a0: NodeId = ast.child_ids[args_start]
+        let a1: NodeId = ast.child_ids[args_start + 1u64]
+        let .Some(expr_node) = unwrap_expref_arg(ast, a1) else {
+            // Validate arg0 is array first (or evaluate it) before reporting arg1 type error.
+            let _ = eval_arg_json(source, ast, offset, a0, "array", 0u64, cur, depth, max_depth)?
+            let bad1: std.json.Value = eval_owned(source, ast, a1, cur, depth, max_depth)?
+            fail JmespathError.runtime(source, offset, err_invalid_type("expref", value_type(bad1), 1u64))
+        }
+        if is_view_path(ast, a0) {
+            return match eval_view_path(ast, a0, cur) {
+                .Some(.List { items }) => {
+                    if name == "sort_by" {
+                        kernel_sort_by_items(source, ast, offset, expr_node, items, depth, max_depth)?
+                    } else {
+                        kernel_min_or_max_by_items(source, ast, offset, expr_node, items, name == "max_by", depth, max_depth)?
+                    }
+                },
+                .Some(other) => fail JmespathError.runtime(source, offset, err_invalid_type("array", value_type(other), 0u64)),
+                .None => fail JmespathError.runtime(source, offset, err_invalid_type("array", .Null, 0u64)),
+            }
+        }
+        let arr: std.json.Value = eval_arg_json(source, ast, offset, a0, "array", 0u64, cur, depth, max_depth)?
+        return match arr {
+            .List { items } => {
+                if name == "sort_by" {
+                    kernel_sort_by_items(source, ast, offset, expr_node, items, depth, max_depth)?
+                } else {
+                    kernel_min_or_max_by_items(source, ast, offset, expr_node, items, name == "max_by", depth, max_depth)?
+                }
+            },
+            other => fail JmespathError.runtime(source, offset, err_invalid_type("array", value_type(other), 0u64)),
+        }
+    }
+
+    // Fall back to user-provided `CustomFunctions` service layer.
+    let owned_args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(args_len)
+    for i in 0u64..args_len {
+        let ai: NodeId = ast.child_ids[args_start + i]
+        owned_args.push(eval_arg_json(source, ast, offset, ai, "json", i, cur, depth, max_depth)?)
+    }
+    let custom_res: Option<std.json.Value> = try {
+        CustomFunctions.call(name, owned_args.view_of())?
+    } catch {
+        e => fail JmespathError.runtime(source, offset, move e),
+    }
+    match move custom_res {
+        .Some(v) => move v,
+        .None => fail JmespathError.runtime(source, offset, .UnknownFunction { name: name.clone() }),
+    }
+}

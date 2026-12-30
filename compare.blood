@@ -1,0 +1,476 @@
+/// JMESPath truthiness, numeric comparison, order-independent JSON equality,
+/// deduplicating object construction, and clean JSON number formatting.
+namespace jmespath
+
+/// Maximum recursion depth for structural `json_equal` checks.
+priv const MAX_EQ_DEPTH: u64 = 256
+
+/// Pure SipHash key for HashDoS-resistant object lookups (`caps: []`).
+@inline
+priv fn pure_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x6au8, 0x6du8, 0x65u8, 0x73u8, 0x70u8, 0x61u8, 0x74u8, 0x68u8,
+        0x5fu8, 0x62u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x30u8, 0x31u8,
+    ])
+}
+
+/// Returns the JMESPath specification type of a `std.json.Value`.
+@inline
+pub fn value_type(v: std.json.Value) -> JmespathType {
+    match v {
+        .Null => .Null,
+        .Bool { .. } => .Boolean,
+        .Number { .. } => .Number,
+        .Str { .. } => .String,
+        .List { .. } => .Array,
+        .Object { .. } => .Object,
+    }
+}
+
+/// Returns whether `v` is truthy according to the JMESPath specification.
+///
+/// Falsy values are: `false`, `null`, `""`, `[]`, and `{}`.
+/// Every number (including `0` and `0.0`) is truthy in JMESPath.
+@inline
+pub fn is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => true,
+        .Str { value } => value.len() > 0u64,
+        .List { items } => items.len() > 0u64,
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()) > 0u64,
+    }
+}
+
+/// Zero-allocation fast path parsing a plain integer JSON number (<= 18 digits) into `i64`.
+@inline
+@overflow(wrap)
+pub fn parse_fast_i64(text: str) -> Option<i64> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if b[0] == '-' {
+        neg = true
+        i = 1u64
+        if i >= n {
+            return .None
+        }
+    }
+    let digits: u64 = n - i
+    if digits > 18u64 {
+        return .None
+    }
+    let first: u8 = b[i]
+    if first == '0' {
+        if digits == 1u64 {
+            return .Some(0i64)
+        }
+        return .None
+    }
+    if first < '1' || first > '9' {
+        return .None
+    }
+    let acc: i64 = (first - '0').to_i64()
+    i += 1u64
+    while i < n {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10i64 + (c - '0').to_i64()
+        i += 1u64
+    }
+    .Some(if neg { 0i64 - acc } else { acc })
+}
+
+/// Parses a `std.json.Number` text as finite `f64`, returning `.None` if non-finite or malformed.
+@inline
+pub fn number_to_f64(text: str) -> Option<f64> {
+    match parse_fast_i64(text) {
+        .Some(v) => .Some(v.to_f64()),
+        .None => try {
+            let f: f64 = std.json.decode<f64>(text)?
+            if std.f64.is_finite(f) { .Some(f) } else { .None }
+        } catch {
+            std.json.Bad { .. } => .None,
+        },
+    }
+}
+
+/// Returns `|x|` for `f64` via sign-bit clearing.
+@inline
+pub fn f64_abs(x: f64) -> f64 {
+    std.f64.from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffffu64)
+}
+
+/// Returns `true` when `x` is an IEEE-754 normal `f64` (neither zero, subnormal, infinity, nor NaN).
+@inline
+priv fn f64_is_normal(x: f64) -> bool {
+    let exp: u64 = (x.to_bits() >> 52u64) & 0x7ffu64
+    exp != 0u64 && exp != 0x7ffu64
+}
+
+/// Relative floating-point equality matching JMESPath/jmespath.rs tolerance
+/// (treats IEEE-754 sum artifacts like `0.7100000000000002` as equal to `0.71`).
+@inline
+pub fn float_eq(a: f64, b: f64) -> bool {
+    if a == b {
+        return true
+    }
+    let abs_a: f64 = f64_abs(a)
+    let abs_b: f64 = f64_abs(b)
+    let diff: f64 = f64_abs(a - b)
+    if !f64_is_normal(a) || !f64_is_normal(b) {
+        diff < (std.f64.EPSILON * std.f64.MIN_POSITIVE)
+    } else {
+        diff / (abs_a + abs_b) < std.f64.EPSILON
+    }
+}
+
+/// Compares two RFC 8259 JSON number texts for JMESPath numerical equality.
+pub fn number_eq(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    match (parse_fast_i64(a), parse_fast_i64(b)) {
+        (.Some(ia), .Some(ib)) => ia == ib,
+        _ => match (number_to_f64(a), number_to_f64(b)) {
+            (.Some(fa), .Some(fb)) => float_eq(fa, fb),
+            _ => false,
+        },
+    }
+}
+
+/// Compares two RFC 8259 JSON number texts numerically (`Ordering`).
+pub fn number_cmp(a: str, b: str) -> Ordering {
+    if a == b {
+        return Ordering.Equal
+    }
+    match (parse_fast_i64(a), parse_fast_i64(b)) {
+        (.Some(ia), .Some(ib)) => {
+            if ia < ib { Ordering.Less }
+            else if ia > ib { Ordering.Greater }
+            else { Ordering.Equal }
+        },
+        _ => match (number_to_f64(a), number_to_f64(b)) {
+            (.Some(fa), .Some(fb)) => {
+                if fa < fb { Ordering.Less }
+                else if fa > fb { Ordering.Greater }
+                else { Ordering.Equal }
+            },
+            _ => Ordering.Equal,
+        },
+    }
+}
+
+/// Formats an `f64` as a JSON `Value.Number`, preferring exact integer text when `x` is
+/// an exact integer within the IEEE-754 safe integer range `[-2^53, 2^53]`.
+pub fn value_from_f64_int_pref(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) {
+        return .Null
+    }
+    let clean: f64 = if x == 0.0 { 0.0 } else { x }
+    if clean == std.f64.trunc(clean) && clean >= -9007199254740992.0 && clean <= 9007199254740992.0 {
+        std.json.Value.from_i64(clean.to_i64())
+    } else {
+        std.json.Value.from_f64(clean)
+    }
+}
+
+/// Formats a computed `f64` as a JSON `Value.Number` normalizing `-0.0` to `0.0`.
+pub fn value_from_f64_clean(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) {
+        return .Null
+    }
+    let clean: f64 = if x == 0.0 { 0.0 } else { x }
+    std.json.Value.from_f64(clean)
+}
+
+/// Compares two `std.json.Value`s using a JMESPath `Comparator`.
+///
+/// `==` and `!=` apply to all JSON values (with order-independent object equality and
+/// numerical equality). `<`, `<=`, `>`, `>=` apply ONLY to numbers and return `.None`
+/// (which evaluates to `null`) if either operand is not a number.
+pub fn compare_values(cmp: Comparator, a: std.json.Value, b: std.json.Value) -> Option<bool> {
+    match cmp {
+        .Equal => .Some(json_equal(a, b)),
+        .NotEqual => .Some(!json_equal(a, b)),
+        .LessThan | .LessThanEqual | .GreaterThan | .GreaterThanEqual => {
+            match (a, b) {
+                (.Number { value: na }, .Number { value: nb }) => {
+                    let ord: Ordering = number_cmp(na.text, nb.text)
+                    .Some(match cmp {
+                        .LessThan => ord is Ordering.Less,
+                        .LessThanEqual => !(ord is Ordering.Greater),
+                        .GreaterThan => ord is Ordering.Greater,
+                        .GreaterThanEqual => !(ord is Ordering.Less),
+                        .Equal | .NotEqual => false,
+                    })
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+/// Order-independent semantic JSON equality following JMESPath rules
+/// (exact/floating-point numeric equality, last-key-wins object deduplication).
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    json_equal_depth(a, b, 0u64)
+}
+
+priv fn json_equal_depth(a: std.json.Value, b: std.json.Value, depth: u64) -> bool {
+    if depth > MAX_EQ_DEPTH {
+        return false
+    }
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: ba }, .Bool { value: bb }) => ba == bb,
+        (.Str { value: sa }, .Str { value: sb }) => sa == sb,
+        (.Number { value: na }, .Number { value: nb }) => number_eq(na.text, nb.text),
+        (.List { items: la }, .List { items: lb }) => {
+            let n: u64 = la.len()
+            if n != lb.len() {
+                return false
+            }
+            for i in 0u64..n {
+                if !json_equal_depth(la.get(i), lb.get(i), depth + 1u64) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Object { keys: ka, values: va }, .Object { keys: kb, values: vb }) => {
+            objects_equal(ka, va, kb, vb, depth + 1u64)
+        },
+        _ => false,
+    }
+}
+
+/// Last-key-wins order-independent object equality.
+/// Uses linear scan for small objects (`<= 16` members) and `std.SecureMap` for larger ones.
+priv fn objects_equal(
+    ka: buf<str>,
+    va: buf<std.json.Value>,
+    kb: buf<str>,
+    vb: buf<std.json.Value>,
+    depth: u64,
+) -> bool {
+    let na: u64 = std.num.min<u64>(ka.len(), va.len())
+    let nb: u64 = std.num.min<u64>(kb.len(), vb.len())
+    if na == 0u64 && nb == 0u64 {
+        return true
+    }
+    if na <= 16u64 && nb <= 16u64 {
+        // Count unique keys in A and verify every last occurrence matches last occurrence in B.
+        let unique_a: u64 = 0u64
+        for i in 0u64..na {
+            let key: view str = ka.get(i)
+            // Skip shadowed earlier duplicate in A.
+            let shadowed: bool = for j in (i + 1u64)..na {
+                if ka.get(j) == key {
+                    break true
+                }
+            } else {
+                false
+            }
+            if shadowed {
+                continue
+            }
+            unique_a += 1u64
+            // Find last occurrence of `key` in B.
+            let found_b: bool = false
+            let k: u64 = nb
+            while k > 0u64 {
+                k -= 1u64
+                if kb.get(k) == key {
+                    if !json_equal_depth(va.get(i), vb.get(k), depth) {
+                        return false
+                    }
+                    found_b = true
+                    break
+                }
+            }
+            if !found_b {
+                return false
+            }
+        }
+        // Count unique keys in B to confirm no extra keys exist in B.
+        let unique_b: u64 = 0u64
+        for i in 0u64..nb {
+            let key: view str = kb.get(i)
+            let shadowed: bool = for j in (i + 1u64)..nb {
+                if kb.get(j) == key {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !shadowed {
+                unique_b += 1u64
+            }
+        }
+        return unique_a == unique_b
+    }
+
+    // General O(N) HashDoS-safe path via pure `std.SecureMap`.
+    let sip = pure_sip_key()
+    let map_b: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(sip, nb)
+    for i in 0u64..nb {
+        map_b.insert(kb.get(i).clone(), i)
+    }
+    let map_a: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(sip, na)
+    for i in 0u64..na {
+        map_a.insert(ka.get(i).clone(), i)
+    }
+    if map_a.len() != map_b.len() {
+        return false
+    }
+    let a_keys: [str] = map_a.keys_view()
+    let a_vals: [u64] = map_a.values_view()
+    for i in 0u64..a_keys.len() {
+        match map_b.get_view_str(a_keys[i]) {
+            .None => return false,
+            .Some(bi) => {
+                if !json_equal_depth(va.get(a_vals[i]), vb.get(bi), depth) {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+/// Deduplicating JSON object builder (last-key-wins overwrite semantics, preserving key order).
+/// Uses a fast linear scan up to 16 keys and switches to a pure `std.SecureMap` index beyond that.
+pub struct ObjectAcc {
+    priv keys: buf<str>,
+    priv values: buf<std.json.Value>,
+    priv index: Option<std.SecureMap<str, u64>>,
+}
+
+/// Creates a new empty `ObjectAcc`.
+pub fn ObjectAcc.new() -> ObjectAcc {
+    ObjectAcc {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+        index: .None,
+    }
+}
+
+/// Inserts or overwrites `key` with `val` (last-key-wins, preserving first-seen slot).
+pub fn ObjectAcc.set(mut o: ObjectAcc, move key: str, move val: std.json.Value) {
+    match move o.index {
+        .Some(m) => {
+            match m.get_view_str(key) {
+                .Some(idx) => {
+                    o.values.set(idx, move val)
+                },
+                .None => {
+                    let pos: u64 = o.keys.len()
+                    let k_copy: str = key.clone()
+                    o.keys.push(move key)
+                    o.values.push(move val)
+                    m.insert(move k_copy, pos)
+                },
+            }
+            o.index = .Some(move m)
+        },
+        .None => {
+            let n: u64 = o.keys.len()
+            for i in 0u64..n {
+                if o.keys.get(i) == key {
+                    o.values.set(i, move val)
+                    o.index = .None
+                    return
+                }
+            }
+            o.keys.push(move key)
+            o.values.push(move val)
+            if o.keys.len() > 16u64 {
+                let m: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(pure_sip_key(), o.keys.len() * 2u64)
+                for i in 0u64..o.keys.len() {
+                    m.insert(o.keys.get(i).clone(), i)
+                }
+                o.index = .Some(move m)
+            } else {
+                o.index = .None
+            }
+        },
+    }
+}
+
+/// Finishes building and returns the deduplicated `std.json.Value.Object`.
+pub fn ObjectAcc.finish(move o: ObjectAcc) -> std.json.Value {
+    .Object { keys: move o.keys, values: move o.values }
+}
+
+/// Returns the indices of the effective (last-key-wins, deduplicated) members of a JSON object
+/// in their last-occurrence or unique order.
+pub fn unique_object_indices(keys: buf<str>, values: buf<std.json.Value>) -> Vec<u64> {
+    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    if n == 0u64 {
+        return out
+    }
+    if n <= 16u64 {
+        for i in 0u64..n {
+            let k: view str = keys.get(i)
+            let shadowed: bool = for j in (i + 1u64)..n {
+                if keys.get(j) == k {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !shadowed {
+                out.push(i)
+            }
+        }
+        return out
+    }
+    let m: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(pure_sip_key(), n)
+    for i in 0u64..n {
+        m.insert(keys.get(i).clone(), i)
+    }
+    let vals: [u64] = m.values_view()
+    for i in 0u64..vals.len() {
+        out.push(vals[i])
+    }
+    out
+}
+
+/// Returns the count of unique keys in a `std.json.Value.Object`.
+pub fn unique_object_len(keys: buf<str>, values: buf<std.json.Value>) -> u64 {
+    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+    if n <= 1u64 {
+        return n
+    }
+    if n <= 16u64 {
+        let count: u64 = 0u64
+        for i in 0u64..n {
+            let k: view str = keys.get(i)
+            let shadowed: bool = for j in (i + 1u64)..n {
+                if keys.get(j) == k {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !shadowed {
+                count += 1u64
+            }
+        }
+        return count
+    }
+    let m: std.SecureMap<str, u8> = std.SecureMap.with_key_and_capacity<str, u8>(pure_sip_key(), n)
+    for i in 0u64..n {
+        m.insert(keys.get(i).clone(), 1u8)
+    }
+    m.len()
+}

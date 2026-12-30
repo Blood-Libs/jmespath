@@ -1,0 +1,465 @@
+/// Borrow-first JMESPath evaluator operating directly over `std.json.Value`.
+///
+/// Pure path expressions (`a.b.c`, `[0]`, `@`, literals, and chains thereof) traverse via
+/// `eval_view_path` returning `Option<view std.json.Value>` with zero intermediate clones
+/// or heap allocations. Projections, filters, comparisons, logical operators, and built-in
+/// functions all borrow view-path operands directly before materializing only the final output.
+namespace jmespath
+
+/// Returns a borrowed view of element `idx` (supporting negative indices) if `v` is an array
+/// and the index is in bounds, else `.None`.
+@inline
+priv fn cur_at_index_view(v: std.json.Value, idx: i32) -> Option<view std.json.Value> from { v } {
+    match v {
+        .List { items } => {
+            let len_i64: i64 = items.len().to_i64()
+            let idx_i64: i64 = idx.to_i64()
+            let target: i64 = if idx_i64 >= 0i64 { idx_i64 } else { len_i64 + idx_i64 }
+            if target >= 0i64 && target < len_i64 {
+                .Some(items.get(target.to_u64()))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Returns `true` when `node_id` is a pure view-navigating path (`Identity`, `Field`, `Index`,
+/// `Literal`, or `Subexpr`/`Pipe` chains of them) that can be evaluated with zero clones and
+/// cannot raise runtime errors (other than depth limits already bounded by the parser).
+pub fn is_view_path(ast: Ast, node_id: NodeId) -> bool {
+    match ast.nodes[node_id.index.to_u64()] {
+        .Identity { .. } | .Field { .. } | .Index { .. } | .Literal { .. } => true,
+        .Subexpr { lhs, rhs, .. } | .Pipe { lhs, rhs, .. } => {
+            is_view_path(ast, lhs) && is_view_path(ast, rhs)
+        },
+        _ => false,
+    }
+}
+
+/// Zero-copy, zero-allocation evaluation of a pure view path against `cur`.
+/// Caller must ensure `is_view_path(ast, node_id)` is `true`; `.None` means exact JSON `null`
+/// (missing field or out-of-bounds index).
+pub fn eval_view_path(ast: Ast, node_id: NodeId, cur: std.json.Value) -> Option<view std.json.Value> from { ast, cur } {
+    match ast.nodes[node_id.index.to_u64()] {
+        .Identity { .. } => .Some(cur),
+        .Field { name, .. } => cur.get_view(name),
+        .Index { idx, .. } => cur_at_index_view(cur, idx),
+        .Literal { lit_idx, .. } => .Some(ast.literals[lit_idx.to_u64()]),
+        .Subexpr { lhs, rhs, .. } | .Pipe { lhs, rhs, .. } => {
+            let .Some(lv) = eval_view_path(ast, lhs, cur) else {
+                return .None
+            }
+            eval_view_path(ast, rhs, lv)
+        },
+        _ => .None,
+    }
+}
+
+/// Returns the byte offset stored on `ast.nodes[node_id]`.
+priv fn node_offset(ast: Ast, node_id: NodeId) -> u64 {
+    match ast.nodes[node_id.index.to_u64()] {
+        .Identity { offset } => offset,
+        .Field { offset, .. } => offset,
+        .Index { offset, .. } => offset,
+        .Slice { offset, .. } => offset,
+        .Literal { offset, .. } => offset,
+        .Subexpr { offset, .. } => offset,
+        .Pipe { offset, .. } => offset,
+        .Or { offset, .. } => offset,
+        .And { offset, .. } => offset,
+        .Not { offset, .. } => offset,
+        .Condition { offset, .. } => offset,
+        .Comparison { offset, .. } => offset,
+        .ObjectValues { offset, .. } => offset,
+        .Projection { offset, .. } => offset,
+        .Flatten { offset, .. } => offset,
+        .MultiList { offset, .. } => offset,
+        .MultiHash { offset, .. } => offset,
+        .Function { offset, .. } => offset,
+        .Expref { offset, .. } => offset,
+    }
+}
+
+/// Evaluates only the JMESPath truthiness of `node_id` without cloning view-path subtrees.
+priv fn eval_truthy(
+    source: str,
+    ast: Ast,
+    node_id: NodeId,
+    cur: std.json.Value,
+    depth: u64,
+    max_depth: u64,
+) -> bool needs { CustomFunctions } fails { JmespathError } {
+    if depth >= max_depth {
+        fail JmespathError.runtime(source, node_offset(ast, node_id), .MaxDepthExceeded { limit: max_depth })
+    }
+    if is_view_path(ast, node_id) {
+        return match eval_view_path(ast, node_id, cur) {
+            .Some(v) => is_truthy(v),
+            .None => false,
+        }
+    }
+    let next_depth: u64 = depth + 1u64
+    match ast.nodes[node_id.index.to_u64()] {
+        .Not { node, .. } => !eval_truthy(source, ast, node, cur, next_depth, max_depth)?,
+        .And { lhs, rhs, .. } => {
+            if !eval_truthy(source, ast, lhs, cur, next_depth, max_depth)? {
+                false
+            } else {
+                eval_truthy(source, ast, rhs, cur, next_depth, max_depth)?
+            }
+        },
+        .Or { lhs, rhs, .. } => {
+            if eval_truthy(source, ast, lhs, cur, next_depth, max_depth)? {
+                true
+            } else {
+                eval_truthy(source, ast, rhs, cur, next_depth, max_depth)?
+            }
+        },
+        .Comparison { comparator, lhs, rhs, .. } => {
+            match eval_comparison(source, ast, comparator, lhs, rhs, cur, next_depth, max_depth)? {
+                .Some(b) => b,
+                .None => false,
+            }
+        },
+        _ => {
+            let v: std.json.Value = eval_owned(source, ast, node_id, cur, depth, max_depth)?
+            is_truthy(v)
+        },
+    }
+}
+
+/// Evaluates a comparison node borrowing view-path operands without cloning.
+priv fn eval_comparison(
+    source: str,
+    ast: Ast,
+    comparator: Comparator,
+    lhs: NodeId,
+    rhs: NodeId,
+    cur: std.json.Value,
+    depth: u64,
+    max_depth: u64,
+) -> Option<bool> needs { CustomFunctions } fails { JmespathError } {
+    let l_is_view: bool = is_view_path(ast, lhs)
+    let r_is_view: bool = is_view_path(ast, rhs)
+    if l_is_view && r_is_view {
+        let lv: Option<view std.json.Value> = eval_view_path(ast, lhs, cur)
+        let rv: Option<view std.json.Value> = eval_view_path(ast, rhs, cur)
+        return match (lv, rv) {
+            (.Some(a), .Some(b)) => compare_values(comparator, a, b),
+            (.None, .None) => compare_values(comparator, .Null, .Null),
+            (.Some(a), .None) => compare_values(comparator, a, .Null),
+            (.None, .Some(b)) => compare_values(comparator, .Null, b),
+        }
+    }
+    if l_is_view {
+        let lv: Option<view std.json.Value> = eval_view_path(ast, lhs, cur)
+        let rv: std.json.Value = eval_owned(source, ast, rhs, cur, depth, max_depth)?
+        return match lv {
+            .Some(a) => compare_values(comparator, a, rv),
+            .None => compare_values(comparator, .Null, rv),
+        }
+    }
+    if r_is_view {
+        let lv: std.json.Value = eval_owned(source, ast, lhs, cur, depth, max_depth)?
+        let rv: Option<view std.json.Value> = eval_view_path(ast, rhs, cur)
+        return match rv {
+            .Some(b) => compare_values(comparator, lv, b),
+            .None => compare_values(comparator, lv, .Null),
+        }
+    }
+    let lv: std.json.Value = eval_owned(source, ast, lhs, cur, depth, max_depth)?
+    let rv: std.json.Value = eval_owned(source, ast, rhs, cur, depth, max_depth)?
+    compare_values(comparator, lv, rv)
+}
+
+/// Adjusts a slice start/stop endpoint against array length `len` and non-zero `step`.
+@inline
+priv fn adjust_slice_endpoint(len: i64, endpoint: i64, step: i64) -> i64 {
+    if endpoint < 0i64 {
+        let adj: i64 = endpoint + len
+        if adj >= 0i64 {
+            adj
+        } else if step < 0i64 {
+            -1i64
+        } else {
+            0i64
+        }
+    } else if endpoint < len {
+        endpoint
+    } else if step < 0i64 {
+        len - 1i64
+    } else {
+        len
+    }
+}
+
+/// Slices a JSON array buffer according to JMESPath `[start:stop:step]` rules (`step != 0`).
+priv fn eval_slice_buf(
+    items: buf<std.json.Value>,
+    start: Option<i32>,
+    stop: Option<i32>,
+    step_i32: i32,
+) -> buf<std.json.Value> {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let len: i64 = items.len().to_i64()
+    if len == 0i64 {
+        return out
+    }
+    let step: i64 = step_i32.to_i64()
+    let a: i64 = match start {
+        .Some(s) => adjust_slice_endpoint(len, s.to_i64(), step),
+        .None => if step < 0i64 { len - 1i64 } else { 0i64 },
+    }
+    let b: i64 = match stop {
+        .Some(e) => adjust_slice_endpoint(len, e.to_i64(), step),
+        .None => if step < 0i64 { -1i64 } else { len },
+    }
+    let i: i64 = a
+    if step > 0i64 {
+        while i < b {
+            out.push(items.get(i.to_u64()).clone())
+            i += step
+        }
+    } else {
+        while i > b {
+            out.push(items.get(i.to_u64()).clone())
+            i += step
+        }
+    }
+    out
+}
+
+/// Runs a projection RHS over borrowed array `items`, keeping non-null results.
+priv fn eval_projection_items(
+    source: str,
+    ast: Ast,
+    rhs: NodeId,
+    items: buf<std.json.Value>,
+    depth: u64,
+    max_depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    let n: u64 = items.len()
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let rhs_is_view: bool = is_view_path(ast, rhs)
+    if rhs_is_view {
+        for i in 0u64..n {
+            match eval_view_path(ast, rhs, items.get(i)) {
+                .Some(v) => {
+                    if !(v is .Null) {
+                        out.push(v.to_owned())
+                    }
+                },
+                .None => (),
+            }
+        }
+        return .List { items: move out }
+    }
+    for i in 0u64..n {
+        let elem_res: std.json.Value = eval_owned(source, ast, rhs, items.get(i), depth, max_depth)?
+        if !(elem_res is .Null) {
+            out.push(move elem_res)
+        }
+    }
+    .List { items: move out }
+}
+
+/// Flattens a borrowed array `items` one level.
+priv fn eval_flatten_items(items: buf<std.json.Value>) -> std.json.Value {
+    let n: u64 = items.len()
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.reserve(n)
+    for i in 0u64..n {
+        match items.get(i) {
+            .List { items: inner } => {
+                for j in 0u64..inner.len() {
+                    out.push(inner.get(j).clone())
+                }
+            },
+            other => out.push(other.clone()),
+        }
+    }
+    .List { items: move out }
+}
+
+/// Extracts deduplicated values from a borrowed object.
+priv fn eval_object_values_borrowed(keys: buf<str>, values: buf<std.json.Value>) -> std.json.Value {
+    let indices: Vec<u64> = unique_object_indices(keys, values)
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.reserve(indices.len())
+    for i in 0u64..indices.len() {
+        out.push(values.get(indices[i]).clone())
+    }
+    .List { items: move out }
+}
+
+/// Evaluates `node_id` against borrowed `cur`, producing an owned `std.json.Value`.
+/// Intermediate pure paths are resolved zero-copy via `eval_view_path`.
+priv fn eval_owned(
+    source: str,
+    ast: Ast,
+    node_id: NodeId,
+    cur: std.json.Value,
+    depth: u64,
+    max_depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+    if depth >= max_depth {
+        fail JmespathError.runtime(source, node_offset(ast, node_id), .MaxDepthExceeded { limit: max_depth })
+    }
+    let next_depth: u64 = depth + 1u64
+    match ast.nodes[node_id.index.to_u64()] {
+        .Identity { .. } => cur.clone(),
+        .Field { name, .. } => match cur.get_view(name) {
+            .Some(v) => v.to_owned(),
+            .None => .Null,
+        },
+        .Index { idx, .. } => match cur_at_index_view(cur, idx) {
+            .Some(v) => v.to_owned(),
+            .None => .Null,
+        },
+        .Literal { lit_idx, .. } => ast.literals[lit_idx.to_u64()].clone(),
+        .Subexpr { lhs, rhs, .. } | .Pipe { lhs, rhs, .. } => {
+            if is_view_path(ast, lhs) {
+                return match eval_view_path(ast, lhs, cur) {
+                    .Some(lv) => eval_owned(source, ast, rhs, lv, next_depth, max_depth)?,
+                    .None => eval_owned(source, ast, rhs, .Null, next_depth, max_depth)?,
+                }
+            }
+            let left: std.json.Value = eval_owned(source, ast, lhs, cur, next_depth, max_depth)?
+            eval_owned(source, ast, rhs, left, next_depth, max_depth)?
+        },
+        .Or { lhs, rhs, .. } => {
+            if is_view_path(ast, lhs) {
+                match eval_view_path(ast, lhs, cur) {
+                    .Some(lv) => if is_truthy(lv) { return lv.to_owned() },
+                    .None => (),
+                }
+                return eval_owned(source, ast, rhs, cur, next_depth, max_depth)?
+            }
+            let left: std.json.Value = eval_owned(source, ast, lhs, cur, next_depth, max_depth)?
+            if is_truthy(left) {
+                move left
+            } else {
+                eval_owned(source, ast, rhs, cur, next_depth, max_depth)?
+            }
+        },
+        .And { lhs, rhs, .. } => {
+            if is_view_path(ast, lhs) {
+                match eval_view_path(ast, lhs, cur) {
+                    .Some(lv) => if !is_truthy(lv) { return lv.to_owned() },
+                    .None => return .Null,
+                }
+                return eval_owned(source, ast, rhs, cur, next_depth, max_depth)?
+            }
+            let left: std.json.Value = eval_owned(source, ast, lhs, cur, next_depth, max_depth)?
+            if !is_truthy(left) {
+                move left
+            } else {
+                eval_owned(source, ast, rhs, cur, next_depth, max_depth)?
+            }
+        },
+        .Not { node, .. } => {
+            .Bool { value: !eval_truthy(source, ast, node, cur, next_depth, max_depth)? }
+        },
+        .Condition { predicate, then_node, .. } => {
+            if eval_truthy(source, ast, predicate, cur, next_depth, max_depth)? {
+                eval_owned(source, ast, then_node, cur, next_depth, max_depth)?
+            } else {
+                .Null
+            }
+        },
+        .Comparison { comparator, lhs, rhs, .. } => {
+            match eval_comparison(source, ast, comparator, lhs, rhs, cur, next_depth, max_depth)? {
+                .Some(b) => .Bool { value: b },
+                .None => .Null,
+            }
+        },
+        .ObjectValues { node, .. } => {
+            if is_view_path(ast, node) {
+                return match eval_view_path(ast, node, cur) {
+                    .Some(.Object { keys, values }) => eval_object_values_borrowed(keys, values),
+                    _ => .Null,
+                }
+            }
+            let subj: std.json.Value = eval_owned(source, ast, node, cur, next_depth, max_depth)?
+            match subj {
+                .Object { keys, values } => eval_object_values_borrowed(keys, values),
+                _ => .Null,
+            }
+        },
+        .Projection { lhs, rhs, .. } => {
+            if is_view_path(ast, lhs) {
+                return match eval_view_path(ast, lhs, cur) {
+                    .Some(.List { items }) => eval_projection_items(source, ast, rhs, items, next_depth, max_depth)?,
+                    _ => .Null,
+                }
+            }
+            let left: std.json.Value = eval_owned(source, ast, lhs, cur, next_depth, max_depth)?
+            match left {
+                .List { items } => eval_projection_items(source, ast, rhs, items, next_depth, max_depth)?,
+                _ => .Null,
+            }
+        },
+        .Flatten { node, .. } => {
+            if is_view_path(ast, node) {
+                return match eval_view_path(ast, node, cur) {
+                    .Some(.List { items }) => eval_flatten_items(items),
+                    _ => .Null,
+                }
+            }
+            let left: std.json.Value = eval_owned(source, ast, node, cur, next_depth, max_depth)?
+            match left {
+                .List { items } => eval_flatten_items(items),
+                _ => .Null,
+            }
+        },
+        .Slice { offset, start, stop, step } => {
+            if step == 0i32 {
+                fail JmespathError.runtime(source, offset, .InvalidSlice)
+            }
+            match cur {
+                .List { items } => .List { items: eval_slice_buf(items, start, stop, step) },
+                _ => .Null,
+            }
+        },
+        .MultiList { start, len, .. } => {
+            if cur is .Null {
+                return .Null
+            }
+            let s: u64 = start.to_u64()
+            let cnt: u64 = len.to_u64()
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(cnt)
+            for i in 0u64..cnt {
+                let child_id: NodeId = ast.child_ids[s + i]
+                out.push(eval_owned(source, ast, child_id, cur, next_depth, max_depth)?)
+            }
+            .List { items: move out }
+        },
+        .MultiHash { start, len, .. } => {
+            if cur is .Null {
+                return .Null
+            }
+            let s: u64 = start.to_u64()
+            let cnt: u64 = len.to_u64()
+            let acc: ObjectAcc = ObjectAcc.new()
+            for i in 0u64..cnt {
+                let kvp = ast.kvps[s + i]
+                let v: std.json.Value = eval_owned(source, ast, kvp.value, cur, next_depth, max_depth)?
+                acc.set(kvp.key.clone(), move v)
+            }
+            acc.finish()
+        },
+        .Expref { offset, .. } => {
+            fail JmespathError.runtime(source, offset, .InvalidType {
+                expected: "json",
+                actual: "expref",
+                position: 0u64,
+            })
+        },
+        .Function { offset, name, args_start, args_len } => {
+            eval_function_call(source, ast, offset, name, args_start.to_u64(), args_len.to_u64(), cur, next_depth, max_depth)?
+        },
+    }
+}

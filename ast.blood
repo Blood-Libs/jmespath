@@ -1,0 +1,138 @@
+/// Compact flat-arena AST and compiled `Expression` for JMESPath.
+namespace jmespath
+
+/// Default maximum parser and evaluator recursion depth.
+pub const DEFAULT_MAX_DEPTH: u64 = 128
+
+/// Index of an `AstNode` inside an `Ast`'s contiguous node arena.
+@derive(Copy, std.Eq, std.Show)
+pub struct NodeId {
+    pub index: u32,
+}
+
+/// Comparison operators in JMESPath comparison expressions.
+@derive(Copy, std.Eq, std.Show)
+pub enum Comparator {
+    Equal,
+    NotEqual,
+    LessThan,
+    LessThanEqual,
+    GreaterThan,
+    GreaterThanEqual,
+}
+
+/// Key-value entry inside a multi-select hash `{ key: expr, ... }`.
+@derive(std.Eq, std.Show)
+pub struct KeyValuePair {
+    pub key: str,
+    pub value: NodeId,
+}
+
+/// Single node inside a flat JMESPath AST arena.
+@derive(std.Eq, std.Show)
+pub enum AstNode {
+    /// Current node (`@`).
+    Identity { pub offset: u64 },
+    /// Field access (`foo` or `"foo"`).
+    Field { pub offset: u64, pub name: str },
+    /// Array element index (`[0]`, `[-1]`).
+    Index { pub offset: u64, pub idx: i32 },
+    /// Array slice (`[start:stop:step]`).
+    Slice { pub offset: u64, pub start: Option<i32>, pub stop: Option<i32>, pub step: i32 },
+    /// Literal JSON or raw-string value stored in `Ast.literals[lit_idx]`.
+    Literal { pub offset: u64, pub lit_idx: u32 },
+    /// Chained subexpression (`lhs.rhs` or `lhs[0]`).
+    Subexpr { pub offset: u64, pub lhs: NodeId, pub rhs: NodeId },
+    /// Pipe expression (`lhs | rhs`), which stops projections and passes LHS result to RHS.
+    Pipe { pub offset: u64, pub lhs: NodeId, pub rhs: NodeId },
+    /// Logical OR (`lhs || rhs`).
+    Or { pub offset: u64, pub lhs: NodeId, pub rhs: NodeId },
+    /// Logical AND (`lhs && rhs`).
+    And { pub offset: u64, pub lhs: NodeId, pub rhs: NodeId },
+    /// Logical NOT (`!node`).
+    Not { pub offset: u64, pub node: NodeId },
+    /// Filter condition: yields `then_node` if `predicate` is truthy, else `null`.
+    Condition { pub offset: u64, pub predicate: NodeId, pub then_node: NodeId },
+    /// Comparison expression (`lhs <op> rhs`).
+    Comparison { pub offset: u64, pub comparator: Comparator, pub lhs: NodeId, pub rhs: NodeId },
+    /// Object wildcard values extraction (`*` / `lhs.*`).
+    ObjectValues { pub offset: u64, pub node: NodeId },
+    /// Projection over array results of `lhs`, mapping each element through `rhs` and dropping `null`s.
+    Projection { pub offset: u64, pub lhs: NodeId, pub rhs: NodeId },
+    /// One-level array flatten (`[]` / `lhs[]`).
+    Flatten { pub offset: u64, pub node: NodeId },
+    /// Multi-select list (`[e1, e2, ...]`), child node IDs live in `Ast.child_ids[start..start+len]`.
+    MultiList { pub offset: u64, pub start: u32, pub len: u32 },
+    /// Multi-select hash (`{k1: e1, ...}`), entries live in `Ast.kvps[start..start+len]`.
+    MultiHash { pub offset: u64, pub start: u32, pub len: u32 },
+    /// Function call (`name(arg1, arg2, ...)`), argument node IDs live in `Ast.child_ids[args_start..args_start+args_len]`.
+    Function { pub offset: u64, pub name: str, pub args_start: u32, pub args_len: u32 },
+    /// Expression reference (`&node`).
+    Expref { pub offset: u64, pub node: NodeId },
+}
+
+/// Flat-arena abstract syntax tree for a parsed JMESPath expression.
+@derive(std.Eq, std.Show)
+pub struct Ast {
+    /// Arena of AST nodes; `root` indexes into this vector.
+    pub nodes: Vec<AstNode>,
+    /// Flat child index pool used by `MultiList` and `Function`.
+    pub child_ids: Vec<NodeId>,
+    /// Flat key-value entry pool used by `MultiHash`.
+    pub kvps: Vec<KeyValuePair>,
+    /// Pool of parsed literal values referenced by `AstNode.Literal`.
+    pub literals: Vec<std.json.Value>,
+    /// Root node of the expression.
+    pub root: NodeId,
+}
+
+/// Returns a borrowed view of the root `AstNode`.
+@inline
+pub fn Ast.root_node(a: Ast) -> view AstNode {
+    a.nodes[a.root.index.to_u64()]
+}
+
+/// Returns a borrowed view of the `AstNode` at `id`.
+@inline
+pub fn Ast.node(a: Ast, id: NodeId) -> view AstNode {
+    a.nodes[id.index.to_u64()]
+}
+
+/// Returns the total number of AST nodes in `a`.
+@inline
+pub fn Ast.node_count(a: Ast) -> u64 {
+    a.nodes.len()
+}
+
+/// A compiled, reusable JMESPath expression.
+///
+/// Compile once with `jmespath.compile(expr)` and evaluate many times against
+/// different `std.json.Value` documents without re-parsing or cloning the AST.
+@derive(std.Eq, std.Show)
+pub struct Expression {
+    priv source: str,
+    priv ast: Ast,
+}
+
+/// Returns the original JMESPath source string of `e`.
+@inline
+pub fn Expression.as_str(e: Expression) -> view str {
+    e.source
+}
+
+/// Borrows the compiled flat-arena `Ast` of `e`.
+@inline
+pub fn Expression.as_ast(e: Expression) -> view Ast {
+    e.ast
+}
+
+/// Evaluation options controlling recursion limits.
+@derive(Copy, std.Eq, std.Show)
+pub struct EvalOptions {
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH,
+}
+
+/// Returns default `EvalOptions` (`max_depth = 128`).
+pub fn EvalOptions.default() -> EvalOptions {
+    EvalOptions { max_depth: DEFAULT_MAX_DEPTH }
+}

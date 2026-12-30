@@ -1,0 +1,339 @@
+/// Unit tests covering lexer, Pratt parser, AST inspection, error formatting,
+/// zero-copy view evaluation, custom functions (`CustomFunctions`), depth limits,
+/// duplicate-key objects, large-object `SecureMap` paths, and spec edge cases.
+namespace jmespath
+
+/// Example custom function layer used to test `CustomFunctions` extensibility.
+pub layer SampleCustomFunctions: CustomFunctions {
+    fn call(name: str, args: [std.json.Value]) -> Option<std.json.Value> fails { RuntimeError } {
+        if name == "double" {
+            validate_signature(args, [.Number], .None)?
+            match args[0] {
+                .Number { value } => match number_to_f64(value.text) {
+                    .Some(fv) => return .Some(value_from_f64_int_pref(fv * 2.0)),
+                    .None => fail .InvalidValue { message: "non-finite number" },
+                },
+                _ => return .None,
+            }
+        }
+        if name == "concat_all" {
+            validate_signature(args, [.String], .Some(.String))?
+            let out: str = ""
+            for i in 0u64..args.len() {
+                match args[i] {
+                    .Str { value } => out.push(value),
+                    _ => (),
+                }
+            }
+            return .Some(.Str { value: move out })
+        }
+        if name == "str_identity" {
+            validate_signature(args, [.String], .None)?
+            return .Some(args[0].clone())
+        }
+        if name == "always_fail" {
+            fail .InvalidValue { message: "forced custom failure" }
+        }
+        .None
+    }
+}
+
+test "lexer: operators, identifiers, numbers, and whitespace" {
+    let toks: Vec<SpannedToken> = tokenize("foo.bar || `\"a\"` | 10")?
+    assert toks.len() == 8u64
+    assert toks[0].offset == 0u64
+    assert toks[0].token == .Identifier { value: "foo" }
+    assert toks[1].token == .Dot
+    assert toks[2].token == .Identifier { value: "bar" }
+    assert toks[3].token == .Or
+    assert toks[4].token == .Literal { value: .Str { value: "a" } }
+    assert toks[5].token == .Pipe
+    assert toks[6].token == .Number { value: 10i32 }
+    assert toks[7].token == .Eof
+}
+
+test "lexer: negative numbers, i32 bounds, and invalid tokens" {
+    let toks: Vec<SpannedToken> = tokenize("foo[0::-1]")?
+    assert toks.len() == 8u64
+    assert toks[2].offset == 4u64
+    assert toks[2].token == .Number { value: 0i32 }
+    assert toks[5].offset == 7u64
+    assert toks[5].token == .Number { value: -1i32 }
+    assert toks[7].token == .Eof
+
+    let min_toks: Vec<SpannedToken> = tokenize("[-2147483648]")?
+    assert min_toks[1].token == .Number { value: std.i32.MIN }
+
+    let max_toks: Vec<SpannedToken> = tokenize("[2147483647]")?
+    assert max_toks[1].token == .Number { value: std.i32.MAX }
+
+    assert (try tokenize("-0")).is_err()
+    assert (try tokenize("-01")).is_err()
+    assert (try tokenize("6455555524")).is_err()
+    assert (try tokenize("-2147483649")).is_err()
+    assert (try tokenize("=")).is_err()
+    assert (try tokenize("~")).is_err()
+    assert (try tokenize("\"unclosed")).is_err()
+    assert (try tokenize("'unclosed")).is_err()
+    assert (try tokenize("`unclosed")).is_err()
+    assert (try tokenize("`a`")).is_err()
+}
+
+test "lexer: raw string and quoted identifier escapes and surrogates" {
+    let raw_toks: Vec<SpannedToken> = tokenize("'a\\nb' 'foo\\'bar' '\\\\' '\\z'")?
+    assert raw_toks[0].token == .Literal { value: .Str { value: "a\\nb" } }
+    assert raw_toks[1].token == .Literal { value: .Str { value: "foo'bar" } }
+    assert raw_toks[2].token == .Literal { value: .Str { value: "\\\\" } }
+    assert raw_toks[3].token == .Literal { value: .Str { value: "\\z" } }
+
+    let q_toks: Vec<SpannedToken> = tokenize("\"\\uD834\\uDD1E\" \"a\\nb\" \"a\\\\nb\"")?
+    assert q_toks[0].token == .QuotedIdentifier { value: "𝄞" }
+    assert q_toks[1].token == .QuotedIdentifier { value: "a\nb" }
+    assert q_toks[2].token == .QuotedIdentifier { value: "a\\nb" }
+}
+
+test "parser: AST inspection and Expression reuse" {
+    let expr: Expression = compile("foo.bar | baz")?
+    assert expr.as_str() == "foo.bar | baz"
+    assert expr.as_ast().node_count() >= 5u64
+    assert expr.is_view_only()
+
+    let d1: std.json.Value = std.json.Value.parse("{\"foo\":{\"bar\":{\"baz\":true}}}")?
+    let d2: std.json.Value = std.json.Value.parse("{\"foo\":{\"bar\":{\"baz\":42}}}")?
+    assert json_equal(expr.search(d1)?, .Bool { value: true })
+    assert json_equal(expr.search(d2)?, std.json.Value.from_i64(42i64))
+
+    // Zero-copy view navigation directly into input document
+    match expr.search_view(d2) {
+        .Some(v) => assert json_equal(v, std.json.Value.from_i64(42i64)),
+        .None => std.r#test.fail_msg("expected borrowed view from search_view"),
+    }
+}
+
+test "parser: depth protection rejects deeply nested expressions" {
+    let deep: str = ""
+    for _ in 0u64..140u64 {
+        deep.push("(")
+    }
+    deep.push("a")
+    for _ in 0u64..140u64 {
+        deep.push(")")
+    }
+    let res = try compile(deep)
+    match res {
+        .Ok(_) => std.r#test.fail_msg("expected max_depth parse failure"),
+        .Err(e) => {
+            assert e.is_syntax()
+            assert e.format().contains("nesting depth")
+        },
+    }
+
+    // Custom smaller depth ceiling
+    let shallow_res = try compile_with_options("((((a))))", EvalOptions { max_depth: 3u64 })
+    assert shallow_res.is_err()
+
+    // Long left-associative dot chain does NOT trip depth limit
+    let chain: str = "a"
+    for _ in 0u64..150u64 {
+        chain.push(".a")
+    }
+    let compiled_chain: Expression = compile(chain)?
+    assert compiled_chain.is_view_only()
+}
+
+test "errors: line, column, and caret formatting" {
+    let err: JmespathError = JmespathError.parse("foo\n..bar\nbaz", 5u64, "Test")
+    assert err.offset == 5u64
+    assert err.line == 1u64
+    assert err.column == 1u64
+    assert err.format() == "Parse error: Test (line 1, column 1)\nfoo\n..bar\n ^\nbaz"
+
+    let single: JmespathError = JmespathError.parse("foo..bar", 4u64, "Test")
+    assert single.line == 0u64
+    assert single.column == 4u64
+    assert single.format() == "Parse error: Test (line 0, column 4)\nfoo..bar\n    ^\n"
+
+    let unk: JmespathError = JmespathError.runtime("nope()", 0u64, .UnknownFunction { name: "nope" })
+    assert unk.is_unknown_function()
+    assert unk.format().contains("Call to undefined function nope")
+}
+
+test "search_json: valid queries and invalid JSON reporting" {
+    let v: std.json.Value = search_json("items[?active].name", "{\"items\":[{\"name\":\"a\",\"active\":true},{\"name\":\"b\",\"active\":false},{\"name\":\"c\",\"active\":true}]}")?
+    let want: std.json.Value = std.json.Value.parse("[\"a\",\"c\"]")?
+    assert json_equal(v, want)
+
+    let bad = try search_json("foo", "{not json")
+    match bad {
+        .Ok(_) => std.r#test.fail_msg("expected InvalidJson error"),
+        .Err(e) => match e.reason {
+            .Runtime { error } => assert error is .InvalidJson { .. },
+            .Parse { .. } => std.r#test.fail_msg("expected Runtime.InvalidJson"),
+        },
+    }
+}
+
+test "custom functions: service CustomFunctions with custom layer and validation" {
+    let doc: std.json.Value = std.json.Value.parse("{\"n\":21,\"a\":\"hi\",\"b\":\"!\"}")?
+    provide { SampleCustomFunctions } {
+        let r1: std.json.Value = search_with_custom("double(n)", doc)?
+        assert json_equal(r1, std.json.Value.from_i64(42i64))
+
+        let r2: std.json.Value = search_with_custom("concat_all(a, ' ', 'world', b)", doc)?
+        assert json_equal(r2, .Str { value: "hi world!" })
+
+        let r3: std.json.Value = search_with_custom("str_identity('ok')", doc)?
+        assert json_equal(r3, .Str { value: "ok" })
+
+        // Built-in functions continue working alongside custom functions
+        let r4: std.json.Value = search_with_custom("double(length(concat_all(a, b)))", doc)?
+        assert json_equal(r4, std.json.Value.from_i64(6i64))
+
+        // Invalid type and arity checks from validate_signature
+        let bad_type = try search_with_custom("double('not_a_number')", doc)
+        match bad_type {
+            .Err(e) => assert e.is_invalid_type(),
+            .Ok(_) => std.r#test.fail_msg("expected invalid-type"),
+        }
+        let bad_arity = try search_with_custom("double(n, n)", doc)
+        match bad_arity {
+            .Err(e) => assert e.is_invalid_arity(),
+            .Ok(_) => std.r#test.fail_msg("expected invalid-arity"),
+        }
+        let custom_fail = try search_with_custom("always_fail()", doc)
+        match custom_fail {
+            .Err(e) => assert e.is_invalid_value(),
+            .Ok(_) => std.r#test.fail_msg("expected invalid-value"),
+        }
+        let missing = try search_with_custom("nonexistent()", doc)
+        match missing {
+            .Err(e) => assert e.is_unknown_function(),
+            .Ok(_) => std.r#test.fail_msg("expected unknown-function"),
+        }
+    }
+
+    // Without custom layer, `double` is unknown-function
+    let default_missing = try search("double(n)", doc)
+    match default_missing {
+        .Err(e) => assert e.is_unknown_function(),
+        .Ok(_) => std.r#test.fail_msg("expected unknown-function under NoCustomFunctions"),
+    }
+}
+
+test "spec edge cases: strict to_number, Unicode reverse/length, ordering, and non-number comparisons" {
+    let empty: std.json.Value = std.json.Value.parse("{}")?
+
+    // Strict JMESPath to_number rejects non-number JSON strings like "true" or "[1]"
+    assert json_equal(search("to_number('true')", empty)?, .Null)
+    assert json_equal(search("to_number('false')", empty)?, .Null)
+    assert json_equal(search("to_number('null')", empty)?, .Null)
+    assert json_equal(search("to_number('[1]')", empty)?, .Null)
+    assert json_equal(search("to_number('{\"a\":1}')", empty)?, .Null)
+    assert json_equal(search("to_number(' 42 ')", empty)?, .Null)
+    assert json_equal(search("to_number('-42.5e1')", empty)?, std.json.Value.parse("-425")?)
+
+    // Unicode codepoint length and reversal (multi-byte BMP + supplementary plane emoji)
+    assert json_equal(search("length('a✓𝄞b')", empty)?, std.json.Value.from_i64(4i64))
+    assert json_equal(search("reverse('a✓𝄞b')", empty)?, .Str { value: "b𝄞✓a" })
+
+    // Ordering operators < <= > >= return null for non-numbers (even strings!)
+    assert json_equal(search("'a' < 'b'", empty)?, .Null)
+    assert json_equal(search("'a' <= 'b'", empty)?, .Null)
+    assert json_equal(search("`true` > `false`", empty)?, .Null)
+    assert json_equal(search("`1` < '2'", empty)?, .Null)
+    assert json_equal(search("`1` == `1.0`", empty)?, .Bool { value: true })
+    assert json_equal(search("`0` == `-0`", empty)?, .Bool { value: true })
+    assert json_equal(search("`1e2` == `100`", empty)?, .Bool { value: true })
+
+    // Order-independent object equality and duplicate-key deduplication
+    assert json_equal(search("`{\"a\":1,\"b\":2}` == `{\"b\":2,\"a\":1}`", empty)?, .Bool { value: true })
+    let dup_doc: std.json.Value = std.json.Value.parse("{\"a\":1,\"b\":2,\"a\":3}")?
+    assert json_equal(search("a", dup_doc)?, std.json.Value.from_i64(3i64))
+    assert json_equal(search("length(@)", dup_doc)?, std.json.Value.from_i64(2i64))
+    assert json_equal(search("sort(keys(@))", dup_doc)?, std.json.Value.parse("[\"a\",\"b\"]")?)
+}
+
+test "large objects: SecureMap path (>16 keys) for equality, merge, keys, values, multihash" {
+    let acc1: ObjectAcc = ObjectAcc.new()
+    let acc2: ObjectAcc = ObjectAcc.new()
+    for i in 0u64..40u64 {
+        acc1.set("k${i}", std.json.Value.from_u64(i))
+        let j: u64 = 39u64 - i
+        acc2.set("k${j}", std.json.Value.from_u64(j))
+    }
+    let o1: std.json.Value = acc1.finish()
+    let o2: std.json.Value = acc2.finish()
+    assert json_equal(o1, o2)
+
+    let root_acc: ObjectAcc = ObjectAcc.new()
+    root_acc.set("o1", move o1)
+    root_acc.set("o2", move o2)
+    let root: std.json.Value = root_acc.finish()
+
+    assert json_equal(search("o1 == o2", root)?, .Bool { value: true })
+    assert json_equal(search("length(o1)", root)?, std.json.Value.from_u64(40u64))
+    assert json_equal(search("length(keys(o1))", root)?, std.json.Value.from_u64(40u64))
+    assert json_equal(search("length(values(o1))", root)?, std.json.Value.from_u64(40u64))
+    assert json_equal(search("merge(o1, o2) == o1", root)?, .Bool { value: true })
+    assert json_equal(search("merge(o1, `{\"k0\": 999}`).k0", root)?, std.json.Value.from_u64(999u64))
+}
+
+test "expref: type(&foo), contains with expref, invalid top-level expref" {
+    let empty: std.json.Value = std.json.Value.parse("{}")?
+    assert json_equal(search("type(&foo)", empty)?, .Str { value: "expref" })
+    assert json_equal(search("contains(`[1, 2]`, &foo)", empty)?, .Bool { value: false })
+    let top_exp = try search("&foo", empty)
+    match top_exp {
+        .Err(e) => assert e.is_invalid_type(),
+        .Ok(_) => std.r#test.fail_msg("expected invalid-type for top-level expref"),
+    }
+}
+
+test "custom functions: search_json_with_custom and ArgumentType helpers" {
+    provide { SampleCustomFunctions } {
+        let out: std.json.Value = search_json_with_custom("double(x)", "{\"x\":15}")?
+        assert json_equal(out, std.json.Value.from_i64(30i64))
+    }
+    let union_t: ArgumentType = .Union { types: [.String, .ArrayNumber] }
+    assert union_t.format() == "string|array[number]"
+    assert union_t.matches_json(.Str { value: "hi" })
+    assert union_t.matches_json(std.json.Value.parse("[1, 2.5]")?)
+    assert !union_t.matches_json(std.json.Value.parse("[1, \"x\"]")?)
+}
+
+test "benchmarks suite queries: deep field, deep logical, multiselect, and eval depth cap" {
+    let deep_doc: std.json.Value = std.json.Value.parse(
+        "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":{\"j\":{\"k\":{\"l\":{\"m\":{\"n\":{\"o\":{\"p\":true}}}}}}}}}}}}}}}}"
+    )?
+    let deep_expr: Expression = compile("a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p")?
+    assert deep_expr.is_view_only()
+    assert json_equal(deep_expr.search(deep_doc)?, .Bool { value: true })
+    assert json_equal(search("a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s", deep_doc)?, .Null)
+
+    let alpha_doc: std.json.Value = std.json.Value.parse(
+        "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"h\":7,\"i\":8,\"j\":9,\"k\":10,\"l\":11,\"m\":12,\"n\":13,\"o\":14,\"p\":15,\"q\":16,\"r\":17,\"s\":18,\"t\":19,\"u\":20,\"v\":21,\"w\":22,\"x\":23,\"y\":24,\"z\":25}"
+    )?
+    assert json_equal(
+        search("a && b && c && d && e && f && g && h && i && j && k && l && m && n && o && p && q && r && s && t && u && v && w && x && y && z", alpha_doc)?,
+        std.json.Value.from_i64(25i64),
+    )
+    assert json_equal(
+        search("z || y || x || w || v || u || t || s || r || q || p || o || n || m || l || k || j || i || h || g || f || e || d || c || b || a", alpha_doc)?,
+        std.json.Value.from_i64(25i64),
+    )
+    assert json_equal(
+        search("length([z, y, x, w, v, u, t, s, r, q, p, o, n, m, l, k, j, i, h, g, f, e, d, c, b, a])", alpha_doc)?,
+        std.json.Value.from_i64(26i64),
+    )
+
+    // Runtime evaluator max_depth enforcement
+    let nested_expr: Expression = compile("!!!!!!a")?
+    let cap_res = try nested_expr.search_with_options(alpha_doc, EvalOptions { max_depth: 3u64 })
+    match cap_res {
+        .Ok(_) => std.r#test.fail_msg("expected MaxDepthExceeded error"),
+        .Err(e) => match e.reason {
+            .Runtime { error } => assert error is .MaxDepthExceeded { .. },
+            .Parse { .. } => std.r#test.fail_msg("expected runtime MaxDepthExceeded"),
+        },
+    }
+}
