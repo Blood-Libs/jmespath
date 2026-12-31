@@ -1,7 +1,7 @@
 # jmespath
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/jmespath@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/jmespath@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure Blood (`v0.0.26`) implementation of the full **JMESPath** query language for JSON.
@@ -19,7 +19,7 @@ Pure Blood (`v0.0.26`) implementation of the full **JMESPath** query language fo
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/jmespath@v0.1.0
+blood pkg add github:Blood-Libs/jmespath@v0.2.0
 ```
 
 ## Quick Start
@@ -134,6 +134,27 @@ provide { MathExtras } {
 
 - Custom functions registered via `CustomFunctions` receive evaluated JSON arguments (`[std.json.Value]`); custom functions accepting raw `&expr` expression references are not exposed in `v0.1.0` (all four built-in expref functions — `map`, `sort_by`, `max_by`, `min_by` — are natively supported).
 - `to_number` intentionally follows the strict JMESPath specification (only valid JSON number strings convert to numbers; strings like `"true"` or `"[1]"` return `null`, fixing a quirk in upstream `jmespath.rs`).
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`6445135626054684999`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 35-jmespath Benchmark Workload (JSON Parse + 20 JMESPath Queries + Canonical Result Fold)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.295 ms/call | 0.139 ms/call | Rust 2.12× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2460 KiB | 2236 KiB | +10% |
+| **Native ELF binary** (stripped release) | 585.3 KiB | 501.1 KiB | +17% |
+| **Release build time** (cold) | 4.4s | 6.2s | 1.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.416 ms/call | 0.215 ms/call | Rust 1.93× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 491.7 KiB / **179.2 KiB** | 216.0 KiB / 81.2 KiB | +121% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 307.7 KiB / **136.3 KiB** | 134.0 KiB / 56.5 KiB | +141% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=122 executed=122 passed=122 failed=0 skipped=0 refused=0` (1.53s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **2.12×** natively (`0.295 ms` vs `0.139 ms`) and Rust leads **1.93×** in WASM32 (+141% `Oz` gz), with `0 unsafe`, `caps: []`, +17% native ELF, and +10% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
