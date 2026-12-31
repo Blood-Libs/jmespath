@@ -1,10 +1,51 @@
-/// Borrow-first JMESPath evaluator operating directly over `std.json.Value`.
+/// Zero-clone borrow-first JMESPath evaluator operating directly over `std.json.Value`.
 ///
-/// Pure path expressions (`a.b.c`, `[0]`, `@`, literals, and chains thereof) traverse via
-/// `eval_view_path` returning `Option<view std.json.Value>` with zero intermediate clones
-/// or heap allocations. Projections, filters, comparisons, logical operators, and built-in
-/// functions all borrow view-path operands directly before materializing only the final output.
+/// Key optimizations over v0.1.0:
+/// - `EvalCtx` + 0-byte `EvalErr` sentinel eliminates 136-byte `sret` `JmespathError` plumbing
+///   from every recursive call on the hot path.
+/// - Precomputed `AstMeta` flags give O(1) view-path / purity / unique-hash / builtin-ID dispatch.
+/// - Borrowed sequence pipeline (`(base: [std.json.Value], indices: [u64], use_idx: bool)`) flows
+///   through `Pipe`, filters (`[?...]`), `Slice`, `ObjectValues` (`.*`), `sort_by`, `sort`,
+///   `reverse`, `max_by`, `min_by`, `length`, `map`, `MultiList`, and `MultiHash` with ZERO
+///   intermediate deep clones of JSON objects or arrays.
+/// - Single-pass `FieldPlan` extraction reads 2..=8 root fields of an object in ONE reverse scan.
+/// - Pre-parsed scalar literals accelerate `==`, `!=`, `<`, `<=`, `>`, `>=` without re-parsing.
 namespace jmespath
+
+/// Zero-byte internal error sentinel; detailed `JmespathError` is stored in `EvalCtx.err`.
+@derive(Copy)
+priv struct EvalErr {}
+
+/// Mutable evaluation context carrying recursion limit and cold error slot.
+priv struct EvalCtx {
+    priv max_depth: u64,
+    priv err: Option<JmespathError>,
+}
+
+priv fn ctx_fail_runtime(mut ctx: EvalCtx, source: str, offset: u64, move err: RuntimeError) -> EvalErr {
+    ctx.err = .Some(JmespathError.runtime(source, offset, move err))
+    EvalErr {}
+}
+
+@inline
+priv fn is_view_node(meta: AstMeta, id: NodeId) -> bool {
+    (meta.node_meta[id.index.to_u64()] & NF_VIEW_PATH) != 0u32
+}
+
+@inline
+priv fn is_pure_node(meta: AstMeta, id: NodeId) -> bool {
+    (meta.node_meta[id.index.to_u64()] & NF_PURE) != 0u32
+}
+
+@inline
+priv fn is_identity_node(meta: AstMeta, id: NodeId) -> bool {
+    (meta.node_meta[id.index.to_u64()] & NF_IDENTITY) != 0u32
+}
+
+@inline
+priv fn node_fn_id(meta: AstMeta, idx: u64) -> u32 {
+    meta.node_meta[idx] >> 8u32
+}
 
 /// Returns a borrowed view of element `idx` (supporting negative indices) if `v` is an array
 /// and the index is in bounds, else `.None`.
@@ -41,10 +82,11 @@ pub fn is_view_path(ast: Ast, node_id: NodeId) -> bool {
 /// Zero-copy, zero-allocation evaluation of a pure view path against `cur`.
 /// Caller must ensure `is_view_path(ast, node_id)` is `true`; `.None` means exact JSON `null`
 /// (missing field or out-of-bounds index).
+@inline
 pub fn eval_view_path(ast: Ast, node_id: NodeId, cur: std.json.Value) -> Option<view std.json.Value> from { ast, cur } {
     match ast.nodes[node_id.index.to_u64()] {
         .Identity { .. } => .Some(cur),
-        .Field { name, .. } => cur.get_view(name),
+        .Field { name, .. } => obj_get_view(cur, name),
         .Index { idx, .. } => cur_at_index_view(cur, idx),
         .Literal { lit_idx, .. } => .Some(ast.literals[lit_idx.to_u64()]),
         .Subexpr { lhs, rhs, .. } | .Pipe { lhs, rhs, .. } => {
@@ -82,67 +124,399 @@ priv fn node_offset(ast: Ast, node_id: NodeId) -> u64 {
     }
 }
 
-/// Evaluates only the JMESPath truthiness of `node_id` without cloning view-path subtrees.
-priv fn eval_truthy(
-    source: str,
-    ast: Ast,
-    node_id: NodeId,
-    cur: std.json.Value,
-    depth: u64,
-    max_depth: u64,
-) -> bool needs { CustomFunctions } fails { JmespathError } {
-    if depth >= max_depth {
-        fail JmespathError.runtime(source, node_offset(ast, node_id), .MaxDepthExceeded { limit: max_depth })
-    }
-    if is_view_path(ast, node_id) {
-        return match eval_view_path(ast, node_id, cur) {
-            .Some(v) => is_truthy(v),
-            .None => false,
-        }
-    }
-    let next_depth: u64 = depth + 1u64
-    match ast.nodes[node_id.index.to_u64()] {
-        .Not { node, .. } => !eval_truthy(source, ast, node, cur, next_depth, max_depth)?,
-        .And { lhs, rhs, .. } => {
-            if !eval_truthy(source, ast, lhs, cur, next_depth, max_depth)? {
-                false
-            } else {
-                eval_truthy(source, ast, rhs, cur, next_depth, max_depth)?
-            }
-        },
-        .Or { lhs, rhs, .. } => {
-            if eval_truthy(source, ast, lhs, cur, next_depth, max_depth)? {
-                true
-            } else {
-                eval_truthy(source, ast, rhs, cur, next_depth, max_depth)?
-            }
-        },
-        .Comparison { comparator, lhs, rhs, .. } => {
-            match eval_comparison(source, ast, comparator, lhs, rhs, cur, next_depth, max_depth)? {
-                .Some(b) => b,
-                .None => false,
-            }
-        },
-        _ => {
-            let v: std.json.Value = eval_owned(source, ast, node_id, cur, depth, max_depth)?
-            is_truthy(v)
-        },
+// ---------------------------------------------------------------------------
+// Loop-invariant hoisted filter predicates & 1-/2-field paths
+// ---------------------------------------------------------------------------
+
+/// Hoisted atomic filter predicate compiled once before a projection loop.
+@derive(Copy)
+priv enum FastAtomKind {
+    None,
+    FieldTruthy,
+    FieldNotTruthy,
+    FieldEqStr,
+    FieldNeStr,
+    FieldCmpI64,
+    StartsWithStr,
+    EndsWithStr,
+    ContainsStr,
+}
+
+@derive(Copy)
+priv struct FastAtom {
+    priv kind: FastAtomKind,
+    priv field_node: u32,
+    priv lit_idx: u32,
+    priv cmp: Comparator,
+    priv rhs_i64: i64,
+    priv fn_offset: u64,
+}
+
+priv fn make_empty_atom() -> FastAtom {
+    FastAtom {
+        kind: .None,
+        field_node: 0u32,
+        lit_idx: 0u32,
+        cmp: .Equal,
+        rhs_i64: 0i64,
+        fn_offset: 0u64,
     }
 }
 
-/// Evaluates a comparison node borrowing view-path operands without cloning.
-priv fn eval_comparison(
+/// Inspects `node_id` once to recognize common atomic filter predicates.
+priv fn compile_fast_atom(ast: Ast, meta: AstMeta, node_id: NodeId) -> FastAtom {
+    let idx: u64 = node_id.index.to_u64()
+    match ast.nodes[idx] {
+        .Field { .. } => FastAtom {
+            kind: .FieldTruthy,
+            field_node: node_id.index,
+            lit_idx: 0u32,
+            cmp: .Equal,
+            rhs_i64: 0i64,
+            fn_offset: 0u64,
+        },
+        .Not { node, .. } => {
+            if (meta.node_meta[node.index.to_u64()] & NF_FIELD) != 0u32 {
+                return FastAtom {
+                    kind: .FieldNotTruthy,
+                    field_node: node.index,
+                    lit_idx: 0u32,
+                    cmp: .Equal,
+                    rhs_i64: 0i64,
+                    fn_offset: 0u64,
+                }
+            }
+            make_empty_atom()
+        },
+        .Comparison { comparator, lhs, rhs, .. } => {
+            if (meta.node_meta[lhs.index.to_u64()] & NF_FIELD) != 0u32 {
+                match ast.nodes[rhs.index.to_u64()] {
+                    .Literal { lit_idx, .. } => match meta.lit_info[lit_idx.to_u64()] {
+                        .Str => {
+                            if comparator is .Equal {
+                                return FastAtom { kind: .FieldEqStr, field_node: lhs.index, lit_idx, cmp: comparator, rhs_i64: 0i64, fn_offset: 0u64 }
+                            } else if comparator is .NotEqual {
+                                return FastAtom { kind: .FieldNeStr, field_node: lhs.index, lit_idx, cmp: comparator, rhs_i64: 0i64, fn_offset: 0u64 }
+                            }
+                        },
+                        .Int { val } => {
+                            return FastAtom { kind: .FieldCmpI64, field_node: lhs.index, lit_idx, cmp: comparator, rhs_i64: val, fn_offset: 0u64 }
+                        },
+                        _ => (),
+                    },
+                    _ => (),
+                }
+            }
+            make_empty_atom()
+        },
+        .Function { offset, args_start, args_len, .. } => {
+            let fn_id: u32 = node_fn_id(meta, idx)
+            if args_len == 2u32 && (fn_id == FN_STARTS_WITH || fn_id == FN_ENDS_WITH || fn_id == FN_CONTAINS) {
+                let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                let a1: NodeId = ast.child_ids[args_start.to_u64() + 1u64]
+                if (meta.node_meta[a0.index.to_u64()] & NF_FIELD) != 0u32 {
+                    match ast.nodes[a1.index.to_u64()] {
+                        .Literal { lit_idx, .. } => {
+                            if meta.lit_info[lit_idx.to_u64()] is .Str {
+                                let k: FastAtomKind = if fn_id == FN_STARTS_WITH {
+                                    .StartsWithStr
+                                } else if fn_id == FN_ENDS_WITH {
+                                    .EndsWithStr
+                                } else {
+                                    .ContainsStr
+                                }
+                                return FastAtom { kind: k, field_node: a0.index, lit_idx, cmp: .Equal, rhs_i64: 0i64, fn_offset: offset }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            make_empty_atom()
+        },
+        _ => make_empty_atom(),
+    }
+}
+
+/// Evaluates a hoisted `FastAtom` against `cur` with zero AST dispatch or recursion.
+@inline
+priv fn eval_fast_atom(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
+    atom: FastAtom,
+    cur: std.json.Value,
+) -> bool fails { EvalErr } {
+    let fname: view str = match ast.nodes[atom.field_node.to_u64()] {
+        .Field { name, .. } => name,
+        _ => "",
+    }
+    match atom.kind {
+        .FieldTruthy => match obj_get_view(cur, fname) {
+            .Some(v) => is_truthy(v),
+            .None => false,
+        },
+        .FieldNotTruthy => match obj_get_view(cur, fname) {
+            .Some(v) => !is_truthy(v),
+            .None => true,
+        },
+        .FieldEqStr => {
+            let target: view str = match ast.literals[atom.lit_idx.to_u64()] {
+                .Str { value } => value,
+                _ => "",
+            }
+            match obj_get_view(cur, fname) {
+                .Some(.Str { value }) => value == target,
+                _ => false,
+            }
+        },
+        .FieldNeStr => {
+            let target: view str = match ast.literals[atom.lit_idx.to_u64()] {
+                .Str { value } => value,
+                _ => "",
+            }
+            match obj_get_view(cur, fname) {
+                .Some(.Str { value }) => value != target,
+                _ => true,
+            }
+        },
+        .FieldCmpI64 => {
+            match obj_get_view(cur, fname) {
+                .Some(v) => compare_value_i64(atom.cmp, v, atom.rhs_i64) ?? false,
+                .None => compare_value_i64(atom.cmp, .Null, atom.rhs_i64) ?? false,
+            }
+        },
+        .StartsWithStr => {
+            let pref: view str = match ast.literals[atom.lit_idx.to_u64()] {
+                .Str { value } => value,
+                _ => "",
+            }
+            match obj_get_view(cur, fname) {
+                .Some(.Str { value }) => value.starts_with(pref),
+                .Some(other) => fail ctx_fail_runtime(mut ctx, source, atom.fn_offset, err_invalid_type("string", value_type(other), 0u64)),
+                .None => fail ctx_fail_runtime(mut ctx, source, atom.fn_offset, err_invalid_type("string", .Null, 0u64)),
+            }
+        },
+        .EndsWithStr => {
+            let suff: view str = match ast.literals[atom.lit_idx.to_u64()] {
+                .Str { value } => value,
+                _ => "",
+            }
+            match obj_get_view(cur, fname) {
+                .Some(.Str { value }) => value.ends_with(suff),
+                .Some(other) => fail ctx_fail_runtime(mut ctx, source, atom.fn_offset, err_invalid_type("string", value_type(other), 0u64)),
+                .None => fail ctx_fail_runtime(mut ctx, source, atom.fn_offset, err_invalid_type("string", .Null, 0u64)),
+            }
+        },
+        .ContainsStr => {
+            let needle: view str = match ast.literals[atom.lit_idx.to_u64()] {
+                .Str { value } => value,
+                _ => "",
+            }
+            match obj_get_view(cur, fname) {
+                .Some(.List { items }) => {
+                    let vs: [std.json.Value] = items.view_of()
+                    for i in 0u64..vs.len() {
+                        match vs[i] {
+                            .Str { value } => if value == needle { return true },
+                            _ => (),
+                        }
+                    }
+                    false
+                },
+                .Some(.Str { value }) => value.contains(needle),
+                .Some(other) => fail ctx_fail_runtime(mut ctx, source, atom.fn_offset, err_invalid_type("string|array", value_type(other), 0u64)),
+                .None => fail ctx_fail_runtime(mut ctx, source, atom.fn_offset, err_invalid_type("string|array", .Null, 0u64)),
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Hoisted top-level filter predicate (`Atom`, `And(Atom, Atom)`, `Or(Atom, Atom)`, or fallback).
+@derive(Copy)
+priv enum FastPredMode {
+    Fallback,
+    Atom,
+    AndAtoms,
+    OrAtoms,
+}
+
+priv struct FastPred {
+    priv mode: FastPredMode,
+    priv a: FastAtom,
+    priv b: FastAtom,
+}
+
+priv fn compile_fast_pred(ast: Ast, meta: AstMeta, pred_id: NodeId) -> FastPred {
+    let atom: FastAtom = compile_fast_atom(ast, meta, pred_id)
+    if !(atom.kind is .None) {
+        return FastPred { mode: .Atom, a: atom, b: make_empty_atom() }
+    }
+    match ast.nodes[pred_id.index.to_u64()] {
+        .And { lhs, rhs, .. } => {
+            let a: FastAtom = compile_fast_atom(ast, meta, lhs)
+            if !(a.kind is .None) {
+                let b: FastAtom = compile_fast_atom(ast, meta, rhs)
+                if !(b.kind is .None) {
+                    return FastPred { mode: .AndAtoms, a, b }
+                }
+            }
+        },
+        .Or { lhs, rhs, .. } => {
+            let a: FastAtom = compile_fast_atom(ast, meta, lhs)
+            if !(a.kind is .None) {
+                let b: FastAtom = compile_fast_atom(ast, meta, rhs)
+                if !(b.kind is .None) {
+                    return FastPred { mode: .OrAtoms, a, b }
+                }
+            }
+        },
+        _ => (),
+    }
+    FastPred { mode: .Fallback, a: make_empty_atom(), b: make_empty_atom() }
+}
+
+@inline
+priv fn eval_fast_pred(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    pred_id: NodeId,
+    fp: FastPred,
+    cur: std.json.Value,
+    depth: u64,
+) -> bool needs { CustomFunctions } fails { EvalErr } {
+    match fp.mode {
+        .Atom => eval_fast_atom(mut ctx, source, ast, fp.a, cur)?,
+        .AndAtoms => {
+            if !eval_fast_atom(mut ctx, source, ast, fp.a, cur)? {
+                false
+            } else {
+                eval_fast_atom(mut ctx, source, ast, fp.b, cur)?
+            }
+        },
+        .OrAtoms => {
+            if eval_fast_atom(mut ctx, source, ast, fp.a, cur)? {
+                true
+            } else {
+                eval_fast_atom(mut ctx, source, ast, fp.b, cur)?
+            }
+        },
+        .Fallback => eval_truthy(mut ctx, source, ast, meta, pred_id, cur, depth)?,
+    }
+}
+
+/// Evaluates a `MultiList` / `MultiHash` child expression inline when it is a direct `.Field`
+/// or view path, avoiding recursive `eval_owned` dispatch on every object element.
+@inline
+priv fn eval_child_fast(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    child_id: NodeId,
+    cur: std.json.Value,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    let cidx: u64 = child_id.index.to_u64()
+    let cflags: u32 = meta.node_meta[cidx]
+    if (cflags & NF_FIELD) != 0u32 {
+        return match ast.nodes[cidx] {
+            .Field { name, .. } => match obj_get_view(cur, name) {
+                .Some(v) => v.to_owned(),
+                .None => .Null,
+            },
+            _ => .Null,
+        }
+    }
+    if (cflags & NF_VIEW_PATH) != 0u32 {
+        return match eval_view_path(ast, child_id, cur) {
+            .Some(v) => v.to_owned(),
+            .None => .Null,
+        }
+    }
+    eval_owned(mut ctx, source, ast, meta, child_id, cur, depth)?
+}
+
+// ---------------------------------------------------------------------------
+// Truthiness & comparisons (0-byte error return, pre-parsed literal fast paths)
+// ---------------------------------------------------------------------------
+
+/// Flips a `Comparator` when swapping LHS and RHS (`a < b` <=> `b > a`).
+@inline
+priv fn flip_comparator(cmp: Comparator) -> Comparator {
+    match cmp {
+        .Equal => .Equal,
+        .NotEqual => .NotEqual,
+        .LessThan => .GreaterThan,
+        .LessThanEqual => .GreaterThanEqual,
+        .GreaterThan => .LessThan,
+        .GreaterThanEqual => .LessThanEqual,
+    }
+}
+
+/// Compares `val` against a pre-classified `Ast.literals[lit_idx]` without re-parsing numbers.
+@inline
+priv fn compare_against_lit(cmp: Comparator, val: std.json.Value, ast: Ast, meta: AstMeta, lit_idx: u32) -> Option<bool> {
+    let idx: u64 = lit_idx.to_u64()
+    match meta.lit_info[idx] {
+        .Int { val: iv } => compare_value_i64(cmp, val, iv),
+        .Float { bits } => compare_value_f64(cmp, val, std.f64.from_bits(bits)),
+        .Str => match ast.literals[idx] {
+            .Str { value: s } => compare_value_str(cmp, val, s),
+            _ => .None,
+        },
+        .Bool { val: bv } => compare_value_bool(cmp, val, bv),
+        .Null => compare_value_null(cmp, val),
+        .Other => compare_values(cmp, val, ast.literals[idx]),
+    }
+}
+
+/// Evaluates a comparison node borrowing view-path operands and using pre-parsed literal fast paths.
+priv fn eval_comparison(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
     comparator: Comparator,
     lhs: NodeId,
     rhs: NodeId,
     cur: std.json.Value,
     depth: u64,
-    max_depth: u64,
-) -> Option<bool> needs { CustomFunctions } fails { JmespathError } {
-    let l_is_view: bool = is_view_path(ast, lhs)
-    let r_is_view: bool = is_view_path(ast, rhs)
+) -> Option<bool> needs { CustomFunctions } fails { EvalErr } {
+    // Fast path: `expr <op> Literal` (e.g. `cpu_cores >= 8`, `tier == 'prod'`, `region == 'us-east-1'`)
+    match ast.nodes[rhs.index.to_u64()] {
+        .Literal { lit_idx, .. } => {
+            if is_view_node(meta, lhs) {
+                return match eval_view_path(ast, lhs, cur) {
+                    .Some(a) => compare_against_lit(comparator, a, ast, meta, lit_idx),
+                    .None => compare_against_lit(comparator, .Null, ast, meta, lit_idx),
+                }
+            }
+            let lv: std.json.Value = eval_owned(mut ctx, source, ast, meta, lhs, cur, depth)?
+            return compare_against_lit(comparator, lv, ast, meta, lit_idx)
+        },
+        _ => (),
+    }
+    // Fast path: `Literal <op> expr` (flip comparator)
+    match ast.nodes[lhs.index.to_u64()] {
+        .Literal { lit_idx, .. } => {
+            let flipped: Comparator = flip_comparator(comparator)
+            if is_view_node(meta, rhs) {
+                return match eval_view_path(ast, rhs, cur) {
+                    .Some(b) => compare_against_lit(flipped, b, ast, meta, lit_idx),
+                    .None => compare_against_lit(flipped, .Null, ast, meta, lit_idx),
+                }
+            }
+            let rv: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, cur, depth)?
+            return compare_against_lit(flipped, rv, ast, meta, lit_idx)
+        },
+        _ => (),
+    }
+    let l_is_view: bool = is_view_node(meta, lhs)
+    let r_is_view: bool = is_view_node(meta, rhs)
     if l_is_view && r_is_view {
         let lv: Option<view std.json.Value> = eval_view_path(ast, lhs, cur)
         let rv: Option<view std.json.Value> = eval_view_path(ast, rhs, cur)
@@ -155,24 +529,100 @@ priv fn eval_comparison(
     }
     if l_is_view {
         let lv: Option<view std.json.Value> = eval_view_path(ast, lhs, cur)
-        let rv: std.json.Value = eval_owned(source, ast, rhs, cur, depth, max_depth)?
+        let rv: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, cur, depth)?
         return match lv {
             .Some(a) => compare_values(comparator, a, rv),
             .None => compare_values(comparator, .Null, rv),
         }
     }
     if r_is_view {
-        let lv: std.json.Value = eval_owned(source, ast, lhs, cur, depth, max_depth)?
+        let lv: std.json.Value = eval_owned(mut ctx, source, ast, meta, lhs, cur, depth)?
         let rv: Option<view std.json.Value> = eval_view_path(ast, rhs, cur)
         return match rv {
             .Some(b) => compare_values(comparator, lv, b),
             .None => compare_values(comparator, lv, .Null),
         }
     }
-    let lv: std.json.Value = eval_owned(source, ast, lhs, cur, depth, max_depth)?
-    let rv: std.json.Value = eval_owned(source, ast, rhs, cur, depth, max_depth)?
+    let lv: std.json.Value = eval_owned(mut ctx, source, ast, meta, lhs, cur, depth)?
+    let rv: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, cur, depth)?
     compare_values(comparator, lv, rv)
 }
+
+/// Evaluates only the JMESPath truthiness of `node_id` without cloning view-path subtrees
+/// or boxing boolean built-in results (`starts_with`, `ends_with`, `contains`).
+priv fn eval_truthy(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    node_id: NodeId,
+    cur: std.json.Value,
+    depth: u64,
+) -> bool needs { CustomFunctions } fails { EvalErr } {
+    if depth >= ctx.max_depth {
+        fail ctx_fail_runtime(mut ctx, source, node_offset(ast, node_id), .MaxDepthExceeded { limit: ctx.max_depth })
+    }
+    let idx: u64 = node_id.index.to_u64()
+    let flags: u32 = meta.node_meta[idx]
+    if (flags & NF_VIEW_PATH) != 0u32 {
+        if (flags & NF_FIELD) != 0u32 {
+            match ast.nodes[idx] {
+                .Field { name, .. } => return match obj_get_view(cur, name) {
+                    .Some(v) => is_truthy(v),
+                    .None => false,
+                },
+                _ => (),
+            }
+        }
+        return match eval_view_path(ast, node_id, cur) {
+            .Some(v) => is_truthy(v),
+            .None => false,
+        }
+    }
+    let next_depth: u64 = depth + 1u64
+    match ast.nodes[idx] {
+        .Not { node, .. } => !eval_truthy(mut ctx, source, ast, meta, node, cur, next_depth)?,
+        .And { lhs, rhs, .. } => {
+            if !eval_truthy(mut ctx, source, ast, meta, lhs, cur, next_depth)? {
+                false
+            } else {
+                eval_truthy(mut ctx, source, ast, meta, rhs, cur, next_depth)?
+            }
+        },
+        .Or { lhs, rhs, .. } => {
+            if eval_truthy(mut ctx, source, ast, meta, lhs, cur, next_depth)? {
+                true
+            } else {
+                eval_truthy(mut ctx, source, ast, meta, rhs, cur, next_depth)?
+            }
+        },
+        .Comparison { comparator, lhs, rhs, .. } => {
+            match eval_comparison(mut ctx, source, ast, meta, comparator, lhs, rhs, cur, next_depth)? {
+                .Some(b) => b,
+                .None => false,
+            }
+        },
+        .Function { offset, args_start, args_len, .. } => {
+            let fn_id: u32 = flags >> 8u32
+            if fn_id == FN_STARTS_WITH || fn_id == FN_ENDS_WITH || fn_id == FN_CONTAINS {
+                return eval_truthy_bool_builtin(
+                    mut ctx, source, ast, meta, offset, fn_id,
+                    args_start.to_u64(), args_len.to_u64(), cur, next_depth,
+                )?
+            }
+            let v: std.json.Value = eval_owned(mut ctx, source, ast, meta, node_id, cur, depth)?
+            is_truthy(v)
+        },
+        _ => {
+            let v: std.json.Value = eval_owned(mut ctx, source, ast, meta, node_id, cur, depth)?
+            is_truthy(v)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice helpers
+// ---------------------------------------------------------------------------
 
 /// Adjusts a slice start/stop endpoint against array length `len` and non-zero `step`.
 @inline
@@ -195,6 +645,21 @@ priv fn adjust_slice_endpoint(len: i64, endpoint: i64, step: i64) -> i64 {
     }
 }
 
+/// Computes adjusted `(a, b, step)` bounds for slicing an array of length `len`.
+@inline
+priv fn compute_slice_bounds(len: i64, start: Option<i32>, stop: Option<i32>, step_i32: i32) -> (i64, i64, i64) {
+    let step: i64 = step_i32.to_i64()
+    let a: i64 = match start {
+        .Some(s) => adjust_slice_endpoint(len, s.to_i64(), step),
+        .None => if step < 0i64 { len - 1i64 } else { 0i64 },
+    }
+    let b: i64 = match stop {
+        .Some(e) => adjust_slice_endpoint(len, e.to_i64(), step),
+        .None => if step < 0i64 { -1i64 } else { len },
+    }
+    (a, b, step)
+}
+
 /// Slices a JSON array buffer according to JMESPath `[start:stop:step]` rules (`step != 0`).
 priv fn eval_slice_buf(
     items: buf<std.json.Value>,
@@ -207,59 +672,796 @@ priv fn eval_slice_buf(
     if len == 0i64 {
         return out
     }
-    let step: i64 = step_i32.to_i64()
-    let a: i64 = match start {
-        .Some(s) => adjust_slice_endpoint(len, s.to_i64(), step),
-        .None => if step < 0i64 { len - 1i64 } else { 0i64 },
-    }
-    let b: i64 = match stop {
-        .Some(e) => adjust_slice_endpoint(len, e.to_i64(), step),
-        .None => if step < 0i64 { -1i64 } else { len },
-    }
+    let (a, b, step) = compute_slice_bounds(len, start, stop, step_i32)
+    let vs: [std.json.Value] = items.view_of()
     let i: i64 = a
     if step > 0i64 {
+        if b > a {
+            out.reserve(((b - a + step - 1i64) / step).to_u64())
+        }
         while i < b {
-            out.push(items.get(i.to_u64()).clone())
+            out.push(vs[i.to_u64()].clone())
             i += step
         }
     } else {
+        if a > b {
+            let neg_step: i64 = 0i64 - step
+            out.reserve(((a - b + neg_step - 1i64) / neg_step).to_u64())
+        }
         while i > b {
-            out.push(items.get(i.to_u64()).clone())
+            out.push(vs[i.to_u64()].clone())
             i += step
         }
     }
     out
 }
 
-/// Runs a projection RHS over borrowed array `items`, keeping non-null results.
-priv fn eval_projection_items(
+/// Builds a sliced index vector over borrowed `(base, indices, use_idx)`, skipping `.Null`
+/// elements to match `Projection { lhs: Slice, rhs: Identity }` semantics.
+priv fn slice_seq_indices(
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+    start: Option<i32>,
+    stop: Option<i32>,
+    step_i32: i32,
+) -> Vec<u64> {
+    let seq_len: i64 = if use_idx { indices.len().to_i64() } else { base.len().to_i64() }
+    if seq_len == 0i64 {
+        return Vec.new<u64>()
+    }
+    let (a, b, step) = compute_slice_bounds(seq_len, start, stop, step_i32)
+    let out: Vec<u64> = if step > 0i64 && b > a {
+        Vec.with_capacity<u64>(((b - a + step - 1i64) / step).to_u64())
+    } else if step < 0i64 && a > b {
+        let ns: i64 = 0i64 - step
+        Vec.with_capacity<u64>(((a - b + ns - 1i64) / ns).to_u64())
+    } else {
+        Vec.new<u64>()
+    }
+    let i: i64 = a
+    if step > 0i64 {
+        while i < b {
+            let bi: u64 = if use_idx { indices[i.to_u64()] } else { i.to_u64() }
+            if !(base[bi] is .Null) {
+                out.push(bi)
+            }
+            i += step
+        }
+    } else {
+        while i > b {
+            let bi: u64 = if use_idx { indices[i.to_u64()] } else { i.to_u64() }
+            if !(base[bi] is .Null) {
+                out.push(bi)
+            }
+            i += step
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fused Projection, Filter, Slice, and Flatten helpers
+// ---------------------------------------------------------------------------
+
+/// Pre-resolved template-slot plan for a projection RHS (`Field`, `MultiList`, or `MultiHash`).
+priv struct ThenPlan {
+    priv kind: u8, // 0=general, 1=Field, 3=MultiList(2..=6 Fields), 4=MultiHash(2..=4 1/2-field paths)
+    priv cnt: u64,
+    priv kvp_start: u64,
+    priv slots: [u64; 6],
+    priv f2_nodes: [u32; 4],
+}
+
+priv const NO_SUB_FIELD: u32 = 0xffff_ffffu32
+
+/// Resolves `then_node` field slots against duplicate-free template `tmpl_keys[0..tmpl_len]`.
+priv fn resolve_then_plan(ast: Ast, meta: AstMeta, then_node: NodeId, tmpl_keys: buf<str>, tmpl_len: u64) -> ThenPlan {
+    let slots: [u64; 6] = [SLOT_NONE; 6]
+    let f2_nodes: [u32; 4] = [NO_SUB_FIELD; 4]
+    let tidx: u64 = then_node.index.to_u64()
+    let tflags: u32 = meta.node_meta[tidx]
+    if (tflags & NF_FIELD) != 0u32 {
+        match ast.nodes[tidx] {
+            .Field { name, .. } => {
+                slots[0] = find_key_slot(tmpl_keys, tmpl_len, name)
+                return ThenPlan { kind: 1u8, cnt: 1u64, kvp_start: 0u64, slots, f2_nodes }
+            },
+            _ => (),
+        }
+    }
+    match ast.nodes[tidx] {
+        .MultiList { start, len, .. } => {
+            let cnt: u64 = len.to_u64()
+            if cnt >= 2u64 && cnt <= 6u64 {
+                let s: u64 = start.to_u64()
+                let all_f: bool = for k in 0u64..cnt {
+                    let cid: NodeId = ast.child_ids[s + k]
+                    if (meta.node_meta[cid.index.to_u64()] & NF_FIELD) == 0u32 {
+                        break false
+                    }
+                    match ast.nodes[cid.index.to_u64()] {
+                        .Field { name, .. } => slots[k] = find_key_slot(tmpl_keys, tmpl_len, name),
+                        _ => break false,
+                    }
+                } else {
+                    true
+                }
+                if all_f {
+                    return ThenPlan { kind: 3u8, cnt, kvp_start: 0u64, slots, f2_nodes }
+                }
+            }
+        },
+        .MultiHash { start, len, .. } => {
+            let cnt: u64 = len.to_u64()
+            if (tflags & NF_UNIQUE_HASH) != 0u32 && cnt >= 2u64 && cnt <= 4u64 {
+                let s: u64 = start.to_u64()
+                let ok: bool = for k in 0u64..cnt {
+                    let vid: NodeId = ast.kvps[s + k].value
+                    let (vk, vf1, vf2) = classify_view_path2(ast, vid)
+                    if vk == 0u8 {
+                        break false
+                    }
+                    match ast.nodes[vf1.to_u64()] {
+                        .Field { name, .. } => slots[k] = find_key_slot(tmpl_keys, tmpl_len, name),
+                        _ => break false,
+                    }
+                    if vk == 2u8 {
+                        f2_nodes[k] = vf2
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    return ThenPlan { kind: 4u8, cnt, kvp_start: s, slots, f2_nodes }
+                }
+            }
+        },
+        _ => (),
+    }
+    ThenPlan { kind: 0u8, cnt: 0u64, kvp_start: 0u64, slots, f2_nodes }
+}
+
+/// Emits the `then_node` output from template-verified `values` in O(1) per field.
+@inline
+priv fn push_then_from_values(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
-    rhs: NodeId,
-    items: buf<std.json.Value>,
-    depth: u64,
-    max_depth: u64,
-) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
-    let n: u64 = items.len()
-    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    let rhs_is_view: bool = is_view_path(ast, rhs)
-    if rhs_is_view {
-        for i in 0u64..n {
-            match eval_view_path(ast, rhs, items.get(i)) {
-                .Some(v) => {
-                    if !(v is .Null) {
-                        out.push(v.to_owned())
+    meta: AstMeta,
+    then_node: NodeId,
+    plan: ThenPlan,
+    elem: std.json.Value,
+    values: buf<std.json.Value>,
+    cond_depth: u64,
+    mut out: buf<std.json.Value>,
+) needs { CustomFunctions } fails { EvalErr } {
+    if plan.kind == 1u8 {
+        let sl: u64 = plan.slots[0]
+        if sl != SLOT_NONE {
+            let v: view std.json.Value = values.get(sl)
+            if !(v is .Null) {
+                out.push(v.to_owned())
+            }
+        }
+    } else if plan.kind == 3u8 {
+        let item_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        item_out.reserve(plan.cnt)
+        for k in 0u64..plan.cnt {
+            let sl: u64 = plan.slots[k]
+            item_out.push(if sl != SLOT_NONE { values.get(sl).clone() } else { .Null })
+        }
+        out.push(.List { items: move item_out })
+    } else if plan.kind == 4u8 {
+        let ok: buf<str> = std.buf.new<str>()
+        let ov: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        ok.reserve(plan.cnt)
+        ov.reserve(plan.cnt)
+        for k in 0u64..plan.cnt {
+            ok.push(ast.kvps[plan.kvp_start + k].key.clone())
+            let sl: u64 = plan.slots[k]
+            if sl == SLOT_NONE {
+                ov.push(.Null)
+            } else {
+                let f2n: u32 = plan.f2_nodes[k]
+                if f2n == NO_SUB_FIELD {
+                    ov.push(values.get(sl).clone())
+                } else {
+                    let f2_name: view str = match ast.nodes[f2n.to_u64()] { .Field { name: s, .. } => s, _ => "" }
+                    match obj_get_view(values.get(sl), f2_name) {
+                        .Some(sv) => ov.push(sv.to_owned()),
+                        .None => ov.push(.Null),
                     }
+                }
+            }
+        }
+        out.push(.Object { keys: move ok, values: move ov })
+    } else {
+        let res: std.json.Value = eval_owned(mut ctx, source, ast, meta, then_node, elem, cond_depth)?
+        if !(res is .Null) {
+            out.push(move res)
+        }
+    }
+}
+
+/// Pushes the evaluated `then_node` result for a single matched element into `out`.
+@inline
+priv fn push_filter_then(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    then_node: NodeId,
+    then_kind: u8,
+    then_field: str,
+    elem: std.json.Value,
+    cond_depth: u64,
+    mut out: buf<std.json.Value>,
+) needs { CustomFunctions } fails { EvalErr } {
+    if then_kind == 1u8 {
+        match obj_get_view(elem, then_field) {
+            .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
+            .None => (),
+        }
+    } else if then_kind == 2u8 {
+        match eval_view_path(ast, then_node, elem) {
+            .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
+            .None => (),
+        }
+    } else {
+        let res: std.json.Value = eval_owned(mut ctx, source, ast, meta, then_node, elem, cond_depth)?
+        if !(res is .Null) {
+            out.push(move res)
+        }
+    }
+}
+
+/// Runs a projection RHS over borrowed sequence `(base, indices, use_idx)`, keeping non-null results.
+priv fn eval_projection_seq(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    rhs: NodeId,
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if n == 0u64 {
+        return .List { items: move out }
+    }
+    let rhs_idx: u64 = rhs.index.to_u64()
+    let rhs_flags: u32 = meta.node_meta[rhs_idx]
+
+    // Fast path 1: pure view-path RHS (e.g. `[*].name`, `[*].id`, `[*].primary_az`)
+    if (rhs_flags & NF_VIEW_PATH) != 0u32 {
+        out.reserve(n)
+        if (rhs_flags & NF_FIELD) != 0u32 {
+            match ast.nodes[rhs_idx] {
+                .Field { name, .. } => {
+                    for i in 0u64..n {
+                        let bi: u64 = if use_idx { indices[i] } else { i }
+                        match obj_get_view(base[bi], name) {
+                            .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
+                            .None => (),
+                        }
+                    }
+                    return .List { items: move out }
                 },
+                _ => (),
+            }
+        }
+        if (rhs_flags & NF_IDENTITY) != 0u32 {
+            for i in 0u64..n {
+                let bi: u64 = if use_idx { indices[i] } else { i }
+                if !(base[bi] is .Null) {
+                    out.push(base[bi].clone())
+                }
+            }
+            return .List { items: move out }
+        }
+        for i in 0u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            match eval_view_path(ast, rhs, base[bi]) {
+                .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
                 .None => (),
             }
         }
         return .List { items: move out }
     }
+
+    // Fast path 2: fused filter projection `arr[?predicate].then_node` with loop-invariant hoisted strings
+    // and template-key O(1) slot extraction on homogeneous duplicate-free objects!
+    match ast.nodes[rhs_idx] {
+        .Condition { predicate, then_node, .. } => {
+            if depth >= ctx.max_depth {
+                fail ctx_fail_runtime(mut ctx, source, node_offset(ast, rhs), .MaxDepthExceeded { limit: ctx.max_depth })
+            }
+            let cond_depth: u64 = depth + 1u64
+            let fp: FastPred = compile_fast_pred(ast, meta, predicate)
+            let then_idx: u64 = then_node.index.to_u64()
+            let then_flags: u32 = meta.node_meta[then_idx]
+            let then_kind: u8 = if (then_flags & NF_FIELD) != 0u32 {
+                1u8
+            } else if (then_flags & NF_VIEW_PATH) != 0u32 {
+                2u8
+            } else {
+                0u8
+            }
+            let then_field: view str = if then_kind == 1u8 {
+                match ast.nodes[then_idx] { .Field { name, .. } => name, _ => "" }
+            } else {
+                ""
+            }
+            let b0: u64 = if use_idx { indices[0] } else { 0u64 }
+
+            // Hoisted single-atom filters (ZERO ast.nodes / ast.literals indexing inside the loop!)
+            match fp.mode {
+                .Atom => {
+                    let f1: view str = match ast.nodes[fp.a.field_node.to_u64()] { .Field { name, .. } => name, _ => "" }
+                    match fp.a.kind {
+                        .FieldTruthy => {
+                            for i in 0u64..n {
+                                let bi: u64 = if use_idx { indices[i] } else { i }
+                                match obj_get_view(base[bi], f1) {
+                                    .Some(v) => if is_truthy(v) {
+                                        push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, base[bi], cond_depth, mut out)?
+                                    },
+                                    .None => (),
+                                }
+                            }
+                            return .List { items: move out }
+                        },
+                        .FieldEqStr => {
+                            let target: view str = match ast.literals[fp.a.lit_idx.to_u64()] { .Str { value } => value, _ => "" }
+                            // For MultiList/MultiHash `then_node`, keep cheap 1-field filter and use template O(1) slots on matches!
+                            if then_kind == 0u8 {
+                                match base[b0] {
+                                    .Object { keys: tk, values: tv } => {
+                                        let tlen: u64 = if tk.len() < tv.len() { tk.len() } else { tv.len() }
+                                        if tlen > 0u64 && keys_are_unique(tk, tlen) {
+                                            let plan: ThenPlan = resolve_then_plan(ast, meta, then_node, tk, tlen)
+                                            if plan.kind == 3u8 || plan.kind == 4u8 {
+                                                for i in 0u64..n {
+                                                    let bi: u64 = if use_idx { indices[i] } else { i }
+                                                    let el: view std.json.Value = base[bi]
+                                                    match obj_get_view(el, f1) {
+                                                        .Some(.Str { value }) => if value == target {
+                                                            match el {
+                                                                .Object { keys, values } => {
+                                                                    if values.len() >= tlen && (i == 0u64 || keys_match_template(keys, tk, tlen)) {
+                                                                        push_then_from_values(mut ctx, source, ast, meta, then_node, plan, el, values, cond_depth, mut out)?
+                                                                    } else {
+                                                                        push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, el, cond_depth, mut out)?
+                                                                    }
+                                                                },
+                                                                _ => push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, el, cond_depth, mut out)?,
+                                                            }
+                                                        },
+                                                        _ => (),
+                                                    }
+                                                }
+                                                return .List { items: move out }
+                                            }
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            }
+                            for i in 0u64..n {
+                                let bi: u64 = if use_idx { indices[i] } else { i }
+                                match obj_get_view(base[bi], f1) {
+                                    .Some(.Str { value }) => if value == target {
+                                        push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, base[bi], cond_depth, mut out)?
+                                    },
+                                    _ => (),
+                                }
+                            }
+                            return .List { items: move out }
+                        },
+                        .StartsWithStr | .EndsWithStr => {
+                            let aff: view str = match ast.literals[fp.a.lit_idx.to_u64()] { .Str { value } => value, _ => "" }
+                            let is_starts: bool = fp.a.kind is .StartsWithStr
+                            let same_field: bool = then_kind == 1u8 && f1 == then_field
+                            for i in 0u64..n {
+                                let bi: u64 = if use_idx { indices[i] } else { i }
+                                match obj_get_view(base[bi], f1) {
+                                    .Some(.Str { value }) => {
+                                        if (is_starts && value.starts_with(aff)) || (!is_starts && value.ends_with(aff)) {
+                                            if same_field {
+                                                out.push(.Str { value: value.clone() })
+                                            } else {
+                                                push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, base[bi], cond_depth, mut out)?
+                                            }
+                                        }
+                                    },
+                                    .Some(other) => fail ctx_fail_runtime(mut ctx, source, fp.a.fn_offset, err_invalid_type("string", value_type(other), 0u64)),
+                                    .None => fail ctx_fail_runtime(mut ctx, source, fp.a.fn_offset, err_invalid_type("string", .Null, 0u64)),
+                                }
+                            }
+                            return .List { items: move out }
+                        },
+                        _ => (),
+                    }
+                },
+                .AndAtoms => {
+                    let f1: view str = match ast.nodes[fp.a.field_node.to_u64()] { .Field { name, .. } => name, _ => "" }
+                    let f2: view str = match ast.nodes[fp.b.field_node.to_u64()] { .Field { name, .. } => name, _ => "" }
+                    // Hoisted `f1 && f2 <cmp> i64` (e.g. `active && cpu_cores >= 8`, `active && mem_gb >= 32`)
+                    if (fp.a.kind is .FieldTruthy) && (fp.b.kind is .FieldCmpI64) {
+                        let cmp: Comparator = fp.b.cmp
+                        let rhs_i: i64 = fp.b.rhs_i64
+                        match base[b0] {
+                            .Object { keys: tk, values: tv } => {
+                                let tlen: u64 = if tk.len() < tv.len() { tk.len() } else { tv.len() }
+                                if n >= 4u64 && tlen > 0u64 && keys_are_unique(tk, tlen) {
+                                    let sf1: u64 = find_key_slot(tk, tlen, f1)
+                                    let sf2: u64 = find_key_slot(tk, tlen, f2)
+                                    let d1: u64 = if sf1 != SLOT_NONE { tlen - sf1 } else { tlen }
+                                    if d1 * 2u64 > tlen {
+                                        let plan: ThenPlan = resolve_then_plan(ast, meta, then_node, tk, tlen)
+                                        for i in 0u64..n {
+                                            let bi: u64 = if use_idx { indices[i] } else { i }
+                                            let el: view std.json.Value = base[bi]
+                                            let handled: bool = match el {
+                                                .Object { keys, values } => {
+                                                    if values.len() >= tlen && (i == 0u64 || keys_match_template(keys, tk, tlen)) {
+                                                        if sf1 != SLOT_NONE && is_truthy(values.get(sf1)) {
+                                                            let ok2: bool = if sf2 != SLOT_NONE {
+                                                                compare_value_i64(cmp, values.get(sf2), rhs_i) ?? false
+                                                            } else {
+                                                                compare_value_i64(cmp, .Null, rhs_i) ?? false
+                                                            }
+                                                            if ok2 {
+                                                                push_then_from_values(mut ctx, source, ast, meta, then_node, plan, el, values, cond_depth, mut out)?
+                                                            }
+                                                        }
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                },
+                                                _ => false,
+                                            }
+                                            if !handled {
+                                                let ok1: bool = match obj_get_view(el, f1) { .Some(v) => is_truthy(v), .None => false }
+                                                if ok1 {
+                                                    let ok2: bool = match obj_get_view(el, f2) {
+                                                        .Some(v) => compare_value_i64(cmp, v, rhs_i) ?? false,
+                                                        .None => compare_value_i64(cmp, .Null, rhs_i) ?? false,
+                                                    }
+                                                    if ok2 {
+                                                        push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, el, cond_depth, mut out)?
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        return .List { items: move out }
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
+                        for i in 0u64..n {
+                            let bi: u64 = if use_idx { indices[i] } else { i }
+                            let ok1: bool = match obj_get_view(base[bi], f1) {
+                                .Some(v) => is_truthy(v),
+                                .None => false,
+                            }
+                            if ok1 {
+                                let ok2: bool = match obj_get_view(base[bi], f2) {
+                                    .Some(v) => compare_value_i64(cmp, v, rhs_i) ?? false,
+                                    .None => compare_value_i64(cmp, .Null, rhs_i) ?? false,
+                                }
+                                if ok2 {
+                                    push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, base[bi], cond_depth, mut out)?
+                                }
+                            }
+                        }
+                        return .List { items: move out }
+                    }
+                    // Hoisted `!f1 && contains(f2, 's')` (e.g. `!active && contains(region, 'east')`)
+                    if (fp.a.kind is .FieldNotTruthy) && (fp.b.kind is .ContainsStr) {
+                        let needle: view str = match ast.literals[fp.b.lit_idx.to_u64()] { .Str { value } => value, _ => "" }
+                        let fn_off: u64 = fp.b.fn_offset
+                        match base[b0] {
+                            .Object { keys: tk, values: tv } => {
+                                let tlen: u64 = if tk.len() < tv.len() { tk.len() } else { tv.len() }
+                                if n >= 4u64 && tlen > 0u64 && keys_are_unique(tk, tlen) {
+                                    let sf1: u64 = find_key_slot(tk, tlen, f1)
+                                    let sf2: u64 = find_key_slot(tk, tlen, f2)
+                                    let d1: u64 = if sf1 != SLOT_NONE { tlen - sf1 } else { tlen }
+                                    if d1 * 2u64 > tlen {
+                                        let plan: ThenPlan = resolve_then_plan(ast, meta, then_node, tk, tlen)
+                                        for i in 0u64..n {
+                                            let bi: u64 = if use_idx { indices[i] } else { i }
+                                            let el: view std.json.Value = base[bi]
+                                            let handled: bool = match el {
+                                                .Object { keys, values } => {
+                                                    if values.len() >= tlen && (i == 0u64 || keys_match_template(keys, tk, tlen)) {
+                                                        let ok1: bool = sf1 == SLOT_NONE || !is_truthy(values.get(sf1))
+                                                        if ok1 {
+                                                            let ok2: bool = if sf2 == SLOT_NONE {
+                                                                fail ctx_fail_runtime(mut ctx, source, fn_off, err_invalid_type("string|array", .Null, 0u64))
+                                                            } else {
+                                                                match values.get(sf2) {
+                                                                    .Str { value } => value.contains(needle),
+                                                                    .List { items } => {
+                                                                        let ilen: u64 = items.len()
+                                                                        for k in 0u64..ilen {
+                                                                            match items.get(k) {
+                                                                                .Str { value } => if value == needle { break true },
+                                                                                _ => (),
+                                                                            }
+                                                                        } else {
+                                                                            false
+                                                                        }
+                                                                    },
+                                                                    other => fail ctx_fail_runtime(mut ctx, source, fn_off, err_invalid_type("string|array", value_type(other), 0u64)),
+                                                                }
+                                                            }
+                                                            if ok2 {
+                                                                push_then_from_values(mut ctx, source, ast, meta, then_node, plan, el, values, cond_depth, mut out)?
+                                                            }
+                                                        }
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                },
+                                                _ => false,
+                                            }
+                                            if !handled {
+                                                let ok1: bool = match obj_get_view(el, f1) { .Some(v) => !is_truthy(v), .None => true }
+                                                if ok1 {
+                                                    let ok2: bool = match obj_get_view(el, f2) {
+                                                        .Some(.Str { value }) => value.contains(needle),
+                                                        .Some(.List { items }) => {
+                                                            let ilen: u64 = items.len()
+                                                            for k in 0u64..ilen {
+                                                                match items.get(k) {
+                                                                    .Str { value } => if value == needle { break true },
+                                                                    _ => (),
+                                                                }
+                                                            } else {
+                                                                false
+                                                            }
+                                                        },
+                                                        .Some(other) => fail ctx_fail_runtime(mut ctx, source, fn_off, err_invalid_type("string|array", value_type(other), 0u64)),
+                                                        .None => fail ctx_fail_runtime(mut ctx, source, fn_off, err_invalid_type("string|array", .Null, 0u64)),
+                                                    }
+                                                    if ok2 {
+                                                        push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, el, cond_depth, mut out)?
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        return .List { items: move out }
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
+                        for i in 0u64..n {
+                            let bi: u64 = if use_idx { indices[i] } else { i }
+                            let ok1: bool = match obj_get_view(base[bi], f1) {
+                                .Some(v) => !is_truthy(v),
+                                .None => true,
+                            }
+                            if ok1 {
+                                let ok2: bool = match obj_get_view(base[bi], f2) {
+                                    .Some(.Str { value }) => value.contains(needle),
+                                    .Some(.List { items }) => {
+                                        let ilen: u64 = items.len()
+                                        for k in 0u64..ilen {
+                                            match items.get(k) {
+                                                .Str { value } => if value == needle { break true },
+                                                _ => (),
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                    .Some(other) => fail ctx_fail_runtime(mut ctx, source, fn_off, err_invalid_type("string|array", value_type(other), 0u64)),
+                                    .None => fail ctx_fail_runtime(mut ctx, source, fn_off, err_invalid_type("string|array", .Null, 0u64)),
+                                }
+                                if ok2 {
+                                    push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, base[bi], cond_depth, mut out)?
+                                }
+                            }
+                        }
+                        return .List { items: move out }
+                    }
+                },
+                .OrAtoms => {
+                    let f1: view str = match ast.nodes[fp.a.field_node.to_u64()] { .Field { name, .. } => name, _ => "" }
+                    let f2: view str = match ast.nodes[fp.b.field_node.to_u64()] { .Field { name, .. } => name, _ => "" }
+                    // Hoisted `contains(f1, 's1') || f2 == 's2'`
+                    if (fp.a.kind is .ContainsStr) && (fp.b.kind is .FieldEqStr) {
+                        let needle: view str = match ast.literals[fp.a.lit_idx.to_u64()] { .Str { value } => value, _ => "" }
+                        let target: view str = match ast.literals[fp.b.lit_idx.to_u64()] { .Str { value } => value, _ => "" }
+                        let fn_off: u64 = fp.a.fn_offset
+                        for i in 0u64..n {
+                            let bi: u64 = if use_idx { indices[i] } else { i }
+                            let ok1: bool = match obj_get_view(base[bi], f1) {
+                                .Some(.List { items }) => {
+                                    let ilen: u64 = items.len()
+                                    for k in 0u64..ilen {
+                                        match items.get(k) {
+                                            .Str { value } => if value == needle { break true },
+                                            _ => (),
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                },
+                                .Some(.Str { value }) => value.contains(needle),
+                                .Some(other) => fail ctx_fail_runtime(mut ctx, source, fn_off, err_invalid_type("string|array", value_type(other), 0u64)),
+                                .None => fail ctx_fail_runtime(mut ctx, source, fn_off, err_invalid_type("string|array", .Null, 0u64)),
+                            }
+                            let matched: bool = if ok1 {
+                                true
+                            } else {
+                                match obj_get_view(base[bi], f2) {
+                                    .Some(.Str { value }) => value == target,
+                                    _ => false,
+                                }
+                            }
+                            if matched {
+                                push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, base[bi], cond_depth, mut out)?
+                            }
+                        }
+                        return .List { items: move out }
+                    }
+                },
+                .Fallback => (),
+            }
+
+            // General filter loop
+            for i in 0u64..n {
+                let bi: u64 = if use_idx { indices[i] } else { i }
+                if eval_fast_pred(mut ctx, source, ast, meta, predicate, fp, base[bi], cond_depth)? {
+                    push_filter_then(mut ctx, source, ast, meta, then_node, then_kind, then_field, base[bi], cond_depth, mut out)?
+                }
+            }
+            return .List { items: move out }
+        },
+        .MultiList { start, len, .. } => {
+            // Fast path 3: direct `[*].[f0, f1, ...]` or `[:K].[f0, f1, ...]` without `eval_owned` per item!
+            let cnt: u64 = len.to_u64()
+            if cnt >= 2u64 && cnt <= 6u64 {
+                let b0: u64 = if use_idx { indices[0] } else { 0u64 }
+                match base[b0] {
+                    .Object { keys: tk, values: tv } => {
+                        let tlen: u64 = if tk.len() < tv.len() { tk.len() } else { tv.len() }
+                        if tlen > 0u64 && keys_are_unique(tk, tlen) {
+                            let plan: ThenPlan = resolve_then_plan(ast, meta, rhs, tk, tlen)
+                            if plan.kind == 3u8 {
+                                let sum_dist: u64 = 0u64
+                                for k in 0u64..cnt {
+                                    let sl: u64 = plan.slots[k]
+                                    sum_dist += if sl != SLOT_NONE { tlen - sl } else { tlen }
+                                }
+                                if sum_dist > tlen {
+                                    out.reserve(n)
+                                    for i in 0u64..n {
+                                        let bi: u64 = if use_idx { indices[i] } else { i }
+                                        let el: view std.json.Value = base[bi]
+                                        let done: bool = match el {
+                                            .Object { keys, values } => {
+                                                if values.len() >= tlen && (i == 0u64 || keys_match_template(keys, tk, tlen)) {
+                                                    push_then_from_values(mut ctx, source, ast, meta, rhs, plan, el, values, depth, mut out)?
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            },
+                                            _ => false,
+                                        }
+                                        if !done {
+                                            let r: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, el, depth)?
+                                            if !(r is .Null) { out.push(move r) }
+                                        }
+                                    }
+                                    return .List { items: move out }
+                                }
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+                let _ = start
+            }
+        },
+        _ => (),
+    }
+
+    // General RHS
+    out.reserve(n)
     for i in 0u64..n {
-        let elem_res: std.json.Value = eval_owned(source, ast, rhs, items.get(i), depth, max_depth)?
+        let bi: u64 = if use_idx { indices[i] } else { i }
+        let elem_res: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, base[bi], depth)?
         if !(elem_res is .Null) {
             out.push(move elem_res)
+        }
+    }
+    .List { items: move out }
+}
+
+/// Fused slice-projection directly over borrowed sequence `(base, indices, use_idx)` without
+/// cloning sliced elements before applying `rhs`.
+priv fn eval_projection_slice(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    start: Option<i32>,
+    stop: Option<i32>,
+    step_i32: i32,
+    rhs: NodeId,
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    let seq_len: i64 = if use_idx { indices.len().to_i64() } else { base.len().to_i64() }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if seq_len == 0i64 {
+        return .List { items: move out }
+    }
+    let (a, b, step) = compute_slice_bounds(seq_len, start, stop, step_i32)
+    let rhs_is_view: bool = is_view_node(meta, rhs)
+    if step > 0i64 {
+        if b > a {
+            out.reserve(((b - a + step - 1i64) / step).to_u64())
+        }
+        let i: i64 = a
+        if rhs_is_view {
+            while i < b {
+                let bi: u64 = if use_idx { indices[i.to_u64()] } else { i.to_u64() }
+                match eval_view_path(ast, rhs, base[bi]) {
+                    .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
+                    .None => (),
+                }
+                i += step
+            }
+        } else {
+            while i < b {
+                let bi: u64 = if use_idx { indices[i.to_u64()] } else { i.to_u64() }
+                let elem_res: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, base[bi], depth)?
+                if !(elem_res is .Null) {
+                    out.push(move elem_res)
+                }
+                i += step
+            }
+        }
+    } else {
+        if a > b {
+            let ns: i64 = 0i64 - step
+            out.reserve(((a - b + ns - 1i64) / ns).to_u64())
+        }
+        let i: i64 = a
+        if rhs_is_view {
+            while i > b {
+                let bi: u64 = if use_idx { indices[i.to_u64()] } else { i.to_u64() }
+                match eval_view_path(ast, rhs, base[bi]) {
+                    .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
+                    .None => (),
+                }
+                i += step
+            }
+        } else {
+            while i > b {
+                let bi: u64 = if use_idx { indices[i.to_u64()] } else { i.to_u64() }
+                let elem_res: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, base[bi], depth)?
+                if !(elem_res is .Null) {
+                    out.push(move elem_res)
+                }
+                i += step
+            }
         }
     }
     .List { items: move out }
@@ -270,14 +1472,157 @@ priv fn eval_flatten_items(items: buf<std.json.Value>) -> std.json.Value {
     let n: u64 = items.len()
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     out.reserve(n)
+    let vs: [std.json.Value] = items.view_of()
     for i in 0u64..n {
-        match items.get(i) {
+        match vs[i] {
             .List { items: inner } => {
-                for j in 0u64..inner.len() {
-                    out.push(inner.get(j).clone())
+                let ivs: [std.json.Value] = inner.view_of()
+                for j in 0u64..ivs.len() {
+                    out.push(ivs[j].clone())
                 }
             },
             other => out.push(other.clone()),
+        }
+    }
+    .List { items: move out }
+}
+
+/// Fused flatten + projection over borrowed `items`: avoids cloning intermediate flattened array.
+priv fn eval_flatten_proj_items(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    items: buf<std.json.Value>,
+    rhs: NodeId,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let vs: [std.json.Value] = items.view_of()
+    let n: u64 = vs.len()
+    let rhs_is_view: bool = is_view_node(meta, rhs)
+    out.reserve(n)
+    for i in 0u64..n {
+        match vs[i] {
+            .List { items: inner } => {
+                let ivs: [std.json.Value] = inner.view_of()
+                for j in 0u64..ivs.len() {
+                    if rhs_is_view {
+                        match eval_view_path(ast, rhs, ivs[j]) {
+                            .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
+                            .None => (),
+                        }
+                    } else {
+                        let r: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, ivs[j], depth)?
+                        if !(r is .Null) {
+                            out.push(move r)
+                        }
+                    }
+                }
+            },
+            other => {
+                if rhs_is_view {
+                    match eval_view_path(ast, rhs, other) {
+                        .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
+                        .None => (),
+                    }
+                } else {
+                    let r: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, other, depth)?
+                    if !(r is .Null) {
+                        out.push(move r)
+                    }
+                }
+            },
+        }
+    }
+    .List { items: move out }
+}
+
+/// Fused flatten-of-view-projection (`arr[*].sub[].rhs`), avoiding intermediate array-of-arrays
+/// allocation and supporting optional prefix slice limit `(start_lim, stop_lim, step_lim)` when pure.
+priv fn eval_flatten_proj_view(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    items: buf<std.json.Value>,
+    sub_node: NodeId,
+    rhs: NodeId,
+    has_slice_limit: bool,
+    lim_start: u64,
+    lim_stop: u64,
+    lim_step: u64,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if has_slice_limit && lim_stop <= lim_start {
+        return .List { items: move out }
+    }
+    if has_slice_limit {
+        out.reserve((lim_stop - lim_start + lim_step - 1u64) / lim_step)
+    }
+    let vs: [std.json.Value] = items.view_of()
+    let n: u64 = vs.len()
+    let rhs_is_view: bool = is_view_node(meta, rhs)
+    let seen: u64 = 0u64
+    for i in 0u64..n {
+        if has_slice_limit && seen >= lim_stop {
+            break
+        }
+        match eval_view_path(ast, sub_node, vs[i]) {
+            .Some(.Null) | .None => (),
+            .Some(.List { items: inner }) => {
+                let ivs: [std.json.Value] = inner.view_of()
+                for j in 0u64..ivs.len() {
+                    if has_slice_limit {
+                        if ivs[j] is .Null {
+                            continue
+                        }
+                        if seen >= lim_stop {
+                            break
+                        }
+                        let take: bool = seen >= lim_start && ((seen - lim_start) % lim_step == 0u64)
+                        seen += 1u64
+                        if !take {
+                            continue
+                        }
+                    }
+                    if rhs_is_view {
+                        match eval_view_path(ast, rhs, ivs[j]) {
+                            .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
+                            .None => (),
+                        }
+                    } else {
+                        let r: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, ivs[j], depth)?
+                        if !(r is .Null) {
+                            out.push(move r)
+                        }
+                    }
+                }
+            },
+            .Some(other) => {
+                if has_slice_limit {
+                    if seen >= lim_stop {
+                        break
+                    }
+                    let take: bool = seen >= lim_start && ((seen - lim_start) % lim_step == 0u64)
+                    seen += 1u64
+                    if !take {
+                        continue
+                    }
+                }
+                if rhs_is_view {
+                    match eval_view_path(ast, rhs, other) {
+                        .Some(v) => if !(v is .Null) { out.push(v.to_owned()) },
+                        .None => (),
+                    }
+                } else {
+                    let r: std.json.Value = eval_owned(mut ctx, source, ast, meta, rhs, other, depth)?
+                    if !(r is .Null) {
+                        out.push(move r)
+                    }
+                }
+            },
         }
     }
     .List { items: move out }
@@ -288,127 +1633,924 @@ priv fn eval_object_values_borrowed(keys: buf<str>, values: buf<std.json.Value>)
     let indices: Vec<u64> = unique_object_indices(keys, values)
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     out.reserve(indices.len())
+    let vs: [std.json.Value] = values.view_of()
     for i in 0u64..indices.len() {
-        out.push(values.get(indices[i]).clone())
+        out.push(vs[indices[i]].clone())
     }
     .List { items: move out }
 }
 
-/// Evaluates `node_id` against borrowed `cur`, producing an owned `std.json.Value`.
-/// Intermediate pure paths are resolved zero-copy via `eval_view_path`.
-priv fn eval_owned(
+// ---------------------------------------------------------------------------
+// Zero-clone Borrowed Sequence Pipeline (`eval_on_seq` & `eval_pipe_stages`)
+// ---------------------------------------------------------------------------
+
+/// Materializes a borrowed `(base, indices, use_idx)` sequence into an owned `std.json.Value.List`.
+priv fn materialize_seq(base: [std.json.Value], indices: [u64], use_idx: bool) -> std.json.Value {
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.reserve(n)
+    if use_idx {
+        for i in 0u64..n {
+            out.push(base[indices[i]].clone())
+        }
+    } else {
+        for i in 0u64..n {
+            out.push(base[i].clone())
+        }
+    }
+    .List { items: move out }
+}
+
+/// Evaluates `node_id` against a borrowed array sequence `(base, indices, use_idx)` without
+/// cloning elements of `base` unless they appear in the final output value.
+priv fn eval_on_seq(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
+    meta: AstMeta,
+    node_id: NodeId,
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    if depth >= ctx.max_depth {
+        fail ctx_fail_runtime(mut ctx, source, node_offset(ast, node_id), .MaxDepthExceeded { limit: ctx.max_depth })
+    }
+    let next_depth: u64 = depth + 1u64
+    let idx: u64 = node_id.index.to_u64()
+    match ast.nodes[idx] {
+        .Identity { .. } => materialize_seq(base, indices, use_idx),
+        .Field { .. } => .Null,
+        .Literal { lit_idx, .. } => ast.literals[lit_idx.to_u64()].clone(),
+        .Index { idx: arr_i, .. } => {
+            let seq_len: i64 = if use_idx { indices.len().to_i64() } else { base.len().to_i64() }
+            let idx_i64: i64 = arr_i.to_i64()
+            let target: i64 = if idx_i64 >= 0i64 { idx_i64 } else { seq_len + idx_i64 }
+            if target >= 0i64 && target < seq_len {
+                let bi: u64 = if use_idx { indices[target.to_u64()] } else { target.to_u64() }
+                base[bi].clone()
+            } else {
+                .Null
+            }
+        },
+        .Slice { offset, start, stop, step } => {
+            if step == 0i32 {
+                fail ctx_fail_runtime(mut ctx, source, offset, .InvalidSlice)
+            }
+            let seq_len: i64 = if use_idx { indices.len().to_i64() } else { base.len().to_i64() }
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            if seq_len == 0i64 {
+                return .List { items: move out }
+            }
+            let (a, b, step64) = compute_slice_bounds(seq_len, start, stop, step)
+            let i: i64 = a
+            if step64 > 0i64 {
+                while i < b {
+                    let bi: u64 = if use_idx { indices[i.to_u64()] } else { i.to_u64() }
+                    out.push(base[bi].clone())
+                    i += step64
+                }
+            } else {
+                while i > b {
+                    let bi: u64 = if use_idx { indices[i.to_u64()] } else { i.to_u64() }
+                    out.push(base[bi].clone())
+                    i += step64
+                }
+            }
+            .List { items: move out }
+        },
+        .Projection { lhs, rhs, .. } => {
+            if is_identity_node(meta, lhs) {
+                return eval_projection_seq(mut ctx, source, ast, meta, rhs, base, indices, use_idx, next_depth)?
+            }
+            match ast.nodes[lhs.index.to_u64()] {
+                .Slice { offset, start, stop, step } => {
+                    if step == 0i32 {
+                        fail ctx_fail_runtime(mut ctx, source, offset, .InvalidSlice)
+                    }
+                    return eval_projection_slice(
+                        mut ctx, source, ast, meta, start, stop, step, rhs,
+                        base, indices, use_idx, next_depth,
+                    )?
+                },
+                _ => (),
+            }
+            let left: std.json.Value = eval_on_seq(mut ctx, source, ast, meta, lhs, base, indices, use_idx, next_depth)?
+            match left {
+                .List { items } => {
+                    let empty: [u64] = []
+                    eval_projection_seq(mut ctx, source, ast, meta, rhs, items.view_of(), empty, false, next_depth)?
+                },
+                _ => .Null,
+            }
+        },
+        .Subexpr { lhs, rhs, .. } => {
+            if is_identity_node(meta, lhs) {
+                return eval_on_seq(mut ctx, source, ast, meta, rhs, base, indices, use_idx, next_depth)?
+            }
+            match ast.nodes[lhs.index.to_u64()] {
+                .Index { idx: arr_i, .. } => {
+                    let seq_len: i64 = if use_idx { indices.len().to_i64() } else { base.len().to_i64() }
+                    let idx_i64: i64 = arr_i.to_i64()
+                    let target: i64 = if idx_i64 >= 0i64 { idx_i64 } else { seq_len + idx_i64 }
+                    if target >= 0i64 && target < seq_len {
+                        let bi: u64 = if use_idx { indices[target.to_u64()] } else { target.to_u64() }
+                        return eval_owned(mut ctx, source, ast, meta, rhs, base[bi], next_depth)?
+                    }
+                    return eval_owned(mut ctx, source, ast, meta, rhs, .Null, next_depth)?
+                },
+                .Function { offset, args_start, args_len, .. } => {
+                    let fn_id: u32 = node_fn_id(meta, lhs.index.to_u64())
+                    if fn_id == FN_MAX_BY || fn_id == FN_MIN_BY {
+                        if args_len == 2u32 {
+                            let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                            let a1: NodeId = ast.child_ids[args_start.to_u64() + 1u64]
+                            if is_identity_node(meta, a0) {
+                                match unwrap_expref_arg(ast, a1) {
+                                    .Some(expr_node) => {
+                                        let win: Option<u64> = find_min_or_max_by_index(
+                                            mut ctx, source, ast, meta, offset, expr_node,
+                                            base, indices, use_idx, fn_id == FN_MAX_BY, next_depth + 1u64,
+                                        )?
+                                        return match win {
+                                            .Some(bi) => eval_owned(mut ctx, source, ast, meta, rhs, base[bi], next_depth)?,
+                                            .None => eval_owned(mut ctx, source, ast, meta, rhs, .Null, next_depth)?,
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        }
+                    } else if (fn_id == FN_MAX || fn_id == FN_MIN) && args_len == 1u32 {
+                        let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                        if is_identity_node(meta, a0) {
+                            let win: Option<u64> = try {
+                                find_min_or_max_index(base, indices, use_idx, fn_id == FN_MAX)?
+                            } catch {
+                                e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
+                            }
+                            return match win {
+                                .Some(bi) => eval_owned(mut ctx, source, ast, meta, rhs, base[bi], next_depth)?,
+                                .None => eval_owned(mut ctx, source, ast, meta, rhs, .Null, next_depth)?,
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+            let left: std.json.Value = eval_on_seq(mut ctx, source, ast, meta, lhs, base, indices, use_idx, next_depth)?
+            eval_owned(mut ctx, source, ast, meta, rhs, left, next_depth)?
+        },
+        .MultiHash { start, len, .. } => {
+            let s: u64 = start.to_u64()
+            let cnt: u64 = len.to_u64()
+            if (meta.node_meta[idx] & NF_UNIQUE_HASH) != 0u32 {
+                let out_keys: buf<str> = std.buf.new<str>()
+                let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                out_keys.reserve(cnt)
+                out_vals.reserve(cnt)
+                for i in 0u64..cnt {
+                    let kvp = ast.kvps[s + i]
+                    let v: std.json.Value = eval_on_seq(mut ctx, source, ast, meta, kvp.value, base, indices, use_idx, next_depth)?
+                    out_keys.push(kvp.key.clone())
+                    out_vals.push(move v)
+                }
+                return .Object { keys: move out_keys, values: move out_vals }
+            }
+            let acc: ObjectAcc = ObjectAcc.new()
+            for i in 0u64..cnt {
+                let kvp = ast.kvps[s + i]
+                let v: std.json.Value = eval_on_seq(mut ctx, source, ast, meta, kvp.value, base, indices, use_idx, next_depth)?
+                acc.set(kvp.key.clone(), move v)
+            }
+            acc.finish()
+        },
+        .MultiList { start, len, .. } => {
+            let s: u64 = start.to_u64()
+            let cnt: u64 = len.to_u64()
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(cnt)
+            for i in 0u64..cnt {
+                out.push(eval_on_seq(mut ctx, source, ast, meta, ast.child_ids[s + i], base, indices, use_idx, next_depth)?)
+            }
+            .List { items: move out }
+        },
+        .Function { offset, name, args_start, args_len } => {
+            let fn_id: u32 = node_fn_id(meta, idx)
+            eval_function_on_seq(
+                mut ctx, source, ast, meta, offset, name, fn_id,
+                args_start.to_u64(), args_len.to_u64(), base, indices, use_idx, next_depth,
+            )?
+        },
+        .Pipe { .. } => {
+            // Unwrap nested pipe spine and run on the same borrowed `base`
+            let stages: [u32; 16] = [0u32; 16]
+            let scnt: u64 = collect_pipe_stages(ast, node_id, mut stages)
+            if scnt > 0u64 {
+                return run_pipe_stages_on_seq(mut ctx, source, ast, meta, stages, 0u64, scnt, base, indices, use_idx, depth)?
+            }
+            let mat: std.json.Value = materialize_seq(base, indices, use_idx)
+            eval_owned(mut ctx, source, ast, meta, node_id, mat, depth)?
+        },
+        _ => {
+            let mat: std.json.Value = materialize_seq(base, indices, use_idx)
+            eval_owned(mut ctx, source, ast, meta, node_id, mat, depth)?
+        },
+    }
+}
+
+/// Collects a left-associative `Pipe` chain `s0 | s1 | ... | s_{k-1}` into `stages[0..k]`
+/// (returns 0 if deeper than 16 stages).
+priv fn collect_pipe_stages(ast: Ast, root: NodeId, mut stages: [u32; 16]) -> u64 {
+    let rev: [u32; 16] = [0u32; 16]
+    let cnt: u64 = 0u64
+    let cur_id: NodeId = root
+    loop {
+        match ast.nodes[cur_id.index.to_u64()] {
+            .Pipe { lhs, rhs, .. } => {
+                if cnt >= 15u64 {
+                    return 0u64
+                }
+                rev[cnt] = rhs.index
+                cnt += 1u64
+                cur_id = lhs
+            },
+            _ => {
+                rev[cnt] = cur_id.index
+                cnt += 1u64
+                break
+            },
+        }
+    }
+    for i in 0u64..cnt {
+        stages[i] = rev[cnt - 1u64 - i]
+    }
+    cnt
+}
+
+/// Runs pipe stages `stages[pos..scnt]` starting from an already-borrowed sequence `(base, indices, use_idx)`.
+priv fn run_pipe_stages_on_seq(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    stages: [u32; 16],
+    pos: u64,
+    scnt: u64,
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    if pos + 1u64 == scnt {
+        return eval_on_seq(mut ctx, source, ast, meta, NodeId { index: stages[pos] }, base, indices, use_idx, depth)?
+    }
+    if depth >= ctx.max_depth {
+        fail ctx_fail_runtime(mut ctx, source, node_offset(ast, NodeId { index: stages[pos] }), .MaxDepthExceeded { limit: ctx.max_depth })
+    }
+    let st_id: NodeId = NodeId { index: stages[pos] }
+    let st_idx: u64 = st_id.index.to_u64()
+
+    // Check if stage `pos` transforms `(base, indices)` -> `(base, next_indices)` without cloning elements!
+    match ast.nodes[st_idx] {
+        .Identity { .. } => {
+            return run_pipe_stages_on_seq(mut ctx, source, ast, meta, stages, pos + 1u64, scnt, base, indices, use_idx, depth + 1u64)?
+        },
+        .Function { offset, args_start, args_len, .. } => {
+            let fn_id: u32 = node_fn_id(meta, st_idx)
+            if fn_id == FN_SORT_BY && args_len == 2u32 {
+                let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                let a1: NodeId = ast.child_ids[args_start.to_u64() + 1u64]
+                if is_identity_node(meta, a0) {
+                    match unwrap_expref_arg(ast, a1) {
+                        .Some(expr_node) => {
+                            let next_idx: Vec<u64> = sort_by_seq_indices(
+                                mut ctx, source, ast, meta, offset, expr_node,
+                                base, indices, use_idx, depth + 1u64,
+                            )?
+                            return run_pipe_stages_on_seq(
+                                mut ctx, source, ast, meta, stages, pos + 1u64, scnt,
+                                base, next_idx.view_of(), true, depth + 1u64,
+                            )?
+                        },
+                        .None => (),
+                    }
+                }
+            } else if fn_id == FN_SORT && args_len == 1u32 {
+                if is_identity_node(meta, ast.child_ids[args_start.to_u64()]) {
+                    let next_idx: Vec<u64> = try {
+                        sort_seq_indices(base, indices, use_idx)?
+                    } catch {
+                        e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
+                    }
+                    return run_pipe_stages_on_seq(
+                        mut ctx, source, ast, meta, stages, pos + 1u64, scnt,
+                        base, next_idx.view_of(), true, depth + 1u64,
+                    )?
+                }
+            } else if fn_id == FN_REVERSE && args_len == 1u32 {
+                if is_identity_node(meta, ast.child_ids[args_start.to_u64()]) {
+                    let n: u64 = if use_idx { indices.len() } else { base.len() }
+                    let next_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+                    let k: u64 = n
+                    while k > 0u64 {
+                        k -= 1u64
+                        next_idx.push(if use_idx { indices[k] } else { k })
+                    }
+                    return run_pipe_stages_on_seq(
+                        mut ctx, source, ast, meta, stages, pos + 1u64, scnt,
+                        base, next_idx.view_of(), true, depth + 1u64,
+                    )?
+                }
+            }
+        },
+        .Projection { lhs: p_lhs, rhs: p_rhs, .. } => {
+            // Case A: `| [*].view_field | join(glue, @)` fused zero-alloc string join!
+            if is_identity_node(meta, p_lhs) && is_view_node(meta, p_rhs) {
+                let next_st: u64 = stages[pos + 1u64].to_u64()
+                match ast.nodes[next_st] {
+                    .Function { offset: j_off, args_start: j_as, args_len: j_al, .. } => {
+                        let j_fn: u32 = node_fn_id(meta, next_st)
+                        if j_fn == FN_JOIN && j_al == 2u32 {
+                            let ja0: NodeId = ast.child_ids[j_as.to_u64()]
+                            let ja1: NodeId = ast.child_ids[j_as.to_u64() + 1u64]
+                            if is_view_node(meta, ja0) && is_identity_node(meta, ja1) {
+                                let joined: std.json.Value = kernel_join_seq_proj(
+                                    mut ctx, source, ast, j_off, ja0, p_rhs,
+                                    base, indices, use_idx,
+                                )?
+                                return run_pipe_stages_owned(mut ctx, source, ast, meta, stages, pos + 2u64, scnt, move joined, depth + 2u64)?
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            // Case B: `| [?pred]` (filter keeping elements -> new index vector)
+            if is_identity_node(meta, p_lhs) {
+                match ast.nodes[p_rhs.index.to_u64()] {
+                    .Condition { predicate, then_node, .. } => {
+                        if is_identity_node(meta, then_node) {
+                            let n: u64 = if use_idx { indices.len() } else { base.len() }
+                            let next_idx: Vec<u64> = Vec.new<u64>()
+                            for i in 0u64..n {
+                                let bi: u64 = if use_idx { indices[i] } else { i }
+                                if !(base[bi] is .Null) && eval_truthy(mut ctx, source, ast, meta, predicate, base[bi], depth + 2u64)? {
+                                    next_idx.push(bi)
+                                }
+                            }
+                            return run_pipe_stages_on_seq(
+                                mut ctx, source, ast, meta, stages, pos + 1u64, scnt,
+                                base, next_idx.view_of(), true, depth + 1u64,
+                            )?
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            // Case C: `| [start:stop:step]` (slice keeping elements -> new index vector)
+            if is_identity_node(meta, p_rhs) {
+                match ast.nodes[p_lhs.index.to_u64()] {
+                    .Slice { offset: s_off, start, stop, step } => {
+                        if step == 0i32 {
+                            fail ctx_fail_runtime(mut ctx, source, s_off, .InvalidSlice)
+                        }
+                        let next_idx: Vec<u64> = slice_seq_indices(base, indices, use_idx, start, stop, step)
+                        return run_pipe_stages_on_seq(
+                            mut ctx, source, ast, meta, stages, pos + 1u64, scnt,
+                            base, next_idx.view_of(), true, depth + 1u64,
+                        )?
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+
+    // Otherwise materialize stage `pos` via `eval_on_seq` and continue owned for `pos+1..scnt`
+    let val: std.json.Value = eval_on_seq(mut ctx, source, ast, meta, st_id, base, indices, use_idx, depth + 1u64)?
+    run_pipe_stages_owned(mut ctx, source, ast, meta, stages, pos + 1u64, scnt, move val, depth + 1u64)?
+}
+
+/// Continues executing remaining pipe stages `stages[pos..scnt]` over an owned `val`.
+priv fn run_pipe_stages_owned(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    stages: [u32; 16],
+    pos: u64,
+    scnt: u64,
+    move val: std.json.Value,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    if pos >= scnt {
+        return move val
+    }
+    let cur_val: std.json.Value = move val
+    let p: u64 = pos
+    let d: u64 = depth
+    while p < scnt {
+        let next_v: std.json.Value = eval_owned(mut ctx, source, ast, meta, NodeId { index: stages[p] }, cur_val, d)?
+        cur_val = move next_v
+        p += 1u64
+        d += 1u64
+    }
+    cur_val
+}
+
+/// Attempts to kick off a `Pipe` spine `stages[0..scnt]` zero-copy by producing a borrowed
+/// `(base, indices)` directly from `cur` at stage 0 (`instances[?...]`, `sort_by(instances, &k)`,
+/// `regions.*`, `instances[:20]`, `instances[*].tags[] | [0:24]`, etc.).
+priv fn eval_pipe_stages(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    stages: [u32; 16],
+    scnt: u64,
+    cur: std.json.Value,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    let s0: NodeId = NodeId { index: stages[0] }
+    let s0_idx: u64 = s0.index.to_u64()
+
+    // Fast path 1: stage 0 is pure view path
+    if is_view_node(meta, s0) {
+        return match eval_view_path(ast, s0, cur) {
+            .Some(.List { items }) => {
+                let empty: [u64] = []
+                run_pipe_stages_on_seq(mut ctx, source, ast, meta, stages, 1u64, scnt, items.view_of(), empty, false, depth + 1u64)?
+            },
+            .Some(lv) => {
+                let v1: std.json.Value = eval_owned(mut ctx, source, ast, meta, NodeId { index: stages[1] }, lv, depth + 1u64)?
+                run_pipe_stages_owned(mut ctx, source, ast, meta, stages, 2u64, scnt, move v1, depth + 2u64)?
+            },
+            .None => {
+                let v1: std.json.Value = eval_owned(mut ctx, source, ast, meta, NodeId { index: stages[1] }, .Null, depth + 1u64)?
+                run_pipe_stages_owned(mut ctx, source, ast, meta, stages, 2u64, scnt, move v1, depth + 2u64)?
+            },
+        }
+    }
+
+    // Fast path 2: stage 0 is a zero-copy sequence producer over `cur`
+    match ast.nodes[s0_idx] {
+        .Projection { lhs: p_lhs, rhs: p_rhs, .. } => {
+            // 2a: `arr[?pred]` where `arr` is view path and `then_node` is Identity
+            if is_view_node(meta, p_lhs) {
+                match ast.nodes[p_rhs.index.to_u64()] {
+                    .Condition { predicate, then_node, .. } => {
+                        if is_identity_node(meta, then_node) {
+                            return match eval_view_path(ast, p_lhs, cur) {
+                                .Some(.List { items }) => {
+                                    let vs: [std.json.Value] = items.view_of()
+                                    let n: u64 = vs.len()
+                                    let fp: FastPred = compile_fast_pred(ast, meta, predicate)
+                                    let filtered: Vec<u64> = Vec.new<u64>()
+                                    if (fp.mode is .Atom) && (fp.a.kind is .FieldEqStr) {
+                                        let f1: view str = match ast.nodes[fp.a.field_node.to_u64()] { .Field { name, .. } => name, _ => "" }
+                                        let target: view str = match ast.literals[fp.a.lit_idx.to_u64()] { .Str { value } => value, _ => "" }
+                                        for i in 0u64..n {
+                                            match obj_get_view(vs[i], f1) {
+                                                .Some(.Str { value }) => if value == target { filtered.push(i) },
+                                                _ => (),
+                                            }
+                                        }
+                                    } else {
+                                        for i in 0u64..n {
+                                            if !(vs[i] is .Null) && eval_fast_pred(mut ctx, source, ast, meta, predicate, fp, vs[i], depth + 2u64)? {
+                                                filtered.push(i)
+                                            }
+                                        }
+                                    }
+                                    run_pipe_stages_on_seq(mut ctx, source, ast, meta, stages, 1u64, scnt, vs, filtered.view_of(), true, depth + 1u64)?
+                                },
+                                _ => {
+                                    let v1: std.json.Value = eval_owned(mut ctx, source, ast, meta, NodeId { index: stages[1] }, .Null, depth + 1u64)?
+                                    run_pipe_stages_owned(mut ctx, source, ast, meta, stages, 2u64, scnt, move v1, depth + 2u64)?
+                                },
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            // 2b: `obj.*` (`Projection(ObjectValues(obj_view), Identity)`)
+            if is_identity_node(meta, p_rhs) {
+                match ast.nodes[p_lhs.index.to_u64()] {
+                    .ObjectValues { node: obj_node, .. } => {
+                        if is_view_node(meta, obj_node) {
+                            return match eval_view_path(ast, obj_node, cur) {
+                                .Some(.Object { keys, values }) => {
+                                    let raw_idx: Vec<u64> = unique_object_indices(keys, values)
+                                    let vs: [std.json.Value] = values.view_of()
+                                    let nn_idx: Vec<u64> = Vec.with_capacity<u64>(raw_idx.len())
+                                    for i in 0u64..raw_idx.len() {
+                                        let ri: u64 = raw_idx[i]
+                                        if !(vs[ri] is .Null) {
+                                            nn_idx.push(ri)
+                                        }
+                                    }
+                                    run_pipe_stages_on_seq(mut ctx, source, ast, meta, stages, 1u64, scnt, vs, nn_idx.view_of(), true, depth + 1u64)?
+                                },
+                                _ => {
+                                    let v1: std.json.Value = eval_owned(mut ctx, source, ast, meta, NodeId { index: stages[1] }, .Null, depth + 1u64)?
+                                    run_pipe_stages_owned(mut ctx, source, ast, meta, stages, 2u64, scnt, move v1, depth + 2u64)?
+                                },
+                            }
+                        }
+                    },
+                    // 2c: `arr[*].tags[] | [0:24]` fused pure flatten-projection + positive prefix slice!
+                    .Flatten { node: flat_src, .. } => {
+                        if is_pure_node(meta, s0) {
+                            match ast.nodes[flat_src.index.to_u64()] {
+                                .Projection { lhs: arr_n, rhs: sub_n, .. } => {
+                                    if is_view_node(meta, arr_n) && is_view_node(meta, sub_n) {
+                                        let s1: u64 = stages[1].to_u64()
+                                        match ast.nodes[s1] {
+                                            .Projection { lhs: sl_n, rhs: sl_rhs, .. } => {
+                                                match ast.nodes[sl_n.index.to_u64()] {
+                                                    .Slice { start: sl_start, stop: sl_stop, step: sl_step, .. } => {
+                                                        if sl_step > 0i32 {
+                                                            let a_ok: bool = match sl_start { .Some(v) => v >= 0i32, .None => true }
+                                                            let b_opt: Option<u64> = match sl_stop {
+                                                                .Some(v) => if v >= 0i32 { .Some(v.to_u64()) } else { .None },
+                                                                .None => .None,
+                                                            }
+                                                            match (a_ok, b_opt) {
+                                                                (true, .Some(lim_stop)) => {
+                                                                    let lim_start: u64 = match sl_start { .Some(v) => v.to_u64(), .None => 0u64 }
+                                                                    let fused: std.json.Value = match eval_view_path(ast, arr_n, cur) {
+                                                                        .Some(.List { items }) => eval_flatten_proj_view(
+                                                                            mut ctx, source, ast, meta, items, sub_n, sl_rhs,
+                                                                            true, lim_start, lim_stop, sl_step.to_u64(), depth + 2u64,
+                                                                        )?,
+                                                                        _ => .Null,
+                                                                    }
+                                                                    return run_pipe_stages_owned(mut ctx, source, ast, meta, stages, 2u64, scnt, move fused, depth + 2u64)?
+                                                                },
+                                                                _ => (),
+                                                            }
+                                                        }
+                                                    },
+                                                    _ => (),
+                                                }
+                                            },
+                                            _ => (),
+                                        }
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        .Function { offset, args_start, args_len, .. } => {
+            let fn_id: u32 = node_fn_id(meta, s0_idx)
+            // 2d: `sort_by(arr_view, &expref) | ...` (with Top-K partial sort for `| [:K].rhs`!)
+            if fn_id == FN_SORT_BY && args_len == 2u32 {
+                let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                let a1: NodeId = ast.child_ids[args_start.to_u64() + 1u64]
+                if is_view_node(meta, a0) {
+                    match unwrap_expref_arg(ast, a1) {
+                        .Some(expr_node) => {
+                            return match eval_view_path(ast, a0, cur) {
+                                .Some(.List { items }) => {
+                                    let vs: [std.json.Value] = items.view_of()
+                                    let empty: [u64] = []
+                                    // Check if stage 1 is a prefix slice `[:K].rhs` eligible for stable Top-K selection!
+                                    if scnt == 2u64 {
+                                        match ast.nodes[stages[1].to_u64()] {
+                                            .Projection { lhs: sl_n, rhs: sl_rhs, .. } => {
+                                                match ast.nodes[sl_n.index.to_u64()] {
+                                                    .Slice { start: sl_start, stop: sl_stop, step: sl_step, .. } => {
+                                                        let starts_at_zero: bool = match sl_start {
+                                                            .None => true,
+                                                            .Some(sv) => sv == 0i32,
+                                                        }
+                                                        if starts_at_zero && sl_step == 1i32 {
+                                                            match sl_stop {
+                                                                .Some(k_i32) => {
+                                                                    if k_i32 > 0i32 {
+                                                                        let k_u64: u64 = k_i32.to_u64()
+                                                                        if k_u64 * 3u64 <= vs.len() {
+                                                                            let top_idx: Vec<u64> = sort_by_topk_indices(
+                                                                                mut ctx, source, ast, meta, offset, expr_node,
+                                                                                vs, k_u64, depth + 1u64,
+                                                                            )?
+                                                                            return eval_projection_seq(
+                                                                                mut ctx, source, ast, meta, sl_rhs,
+                                                                                vs, top_idx.view_of(), true, depth + 2u64,
+                                                                            )?
+                                                                        }
+                                                                    }
+                                                                },
+                                                                .None => (),
+                                                            }
+                                                        }
+                                                    },
+                                                    _ => (),
+                                                }
+                                            },
+                                            _ => (),
+                                        }
+                                    }
+                                    let sorted_idx: Vec<u64> = sort_by_seq_indices(
+                                        mut ctx, source, ast, meta, offset, expr_node,
+                                        vs, empty, false, depth + 1u64,
+                                    )?
+                                    run_pipe_stages_on_seq(mut ctx, source, ast, meta, stages, 1u64, scnt, vs, sorted_idx.view_of(), true, depth + 1u64)?
+                                },
+                                .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", value_type(other), 0u64)),
+                                .None => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", .Null, 0u64)),
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            } else if fn_id == FN_SORT && args_len == 1u32 {
+                let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                if is_view_node(meta, a0) {
+                    return match eval_view_path(ast, a0, cur) {
+                        .Some(.List { items }) => {
+                            let vs: [std.json.Value] = items.view_of()
+                            let empty: [u64] = []
+                            let sorted_idx: Vec<u64> = try {
+                                sort_seq_indices(vs, empty, false)?
+                            } catch {
+                                e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
+                            }
+                            run_pipe_stages_on_seq(mut ctx, source, ast, meta, stages, 1u64, scnt, vs, sorted_idx.view_of(), true, depth + 1u64)?
+                        },
+                        .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array[string]|array[number]", value_type(other), 0u64)),
+                        .None => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array[string]|array[number]", .Null, 0u64)),
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+
+    // Fallback: evaluate stage 0 owned and run remaining stages
+    let v0: std.json.Value = eval_owned(mut ctx, source, ast, meta, s0, cur, depth + 1u64)?
+    run_pipe_stages_owned(mut ctx, source, ast, meta, stages, 1u64, scnt, move v0, depth + 1u64)?
+}
+
+// ---------------------------------------------------------------------------
+// Core Owned Evaluator
+// ---------------------------------------------------------------------------
+
+/// Evaluates `node_id` against borrowed `cur`, producing an owned `std.json.Value`.
+priv fn eval_owned(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
     node_id: NodeId,
     cur: std.json.Value,
     depth: u64,
-    max_depth: u64,
-) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
-    if depth >= max_depth {
-        fail JmespathError.runtime(source, node_offset(ast, node_id), .MaxDepthExceeded { limit: max_depth })
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    if depth >= ctx.max_depth {
+        fail ctx_fail_runtime(mut ctx, source, node_offset(ast, node_id), .MaxDepthExceeded { limit: ctx.max_depth })
     }
     let next_depth: u64 = depth + 1u64
-    match ast.nodes[node_id.index.to_u64()] {
+    let idx: u64 = node_id.index.to_u64()
+    match ast.nodes[idx] {
         .Identity { .. } => cur.clone(),
-        .Field { name, .. } => match cur.get_view(name) {
+        .Field { name, .. } => match obj_get_view(cur, name) {
             .Some(v) => v.to_owned(),
             .None => .Null,
         },
-        .Index { idx, .. } => match cur_at_index_view(cur, idx) {
+        .Index { idx: arr_i, .. } => match cur_at_index_view(cur, arr_i) {
             .Some(v) => v.to_owned(),
             .None => .Null,
         },
         .Literal { lit_idx, .. } => ast.literals[lit_idx.to_u64()].clone(),
-        .Subexpr { lhs, rhs, .. } | .Pipe { lhs, rhs, .. } => {
-            if is_view_path(ast, lhs) {
+        .Subexpr { lhs, rhs, .. } => {
+            if is_view_node(meta, lhs) {
                 return match eval_view_path(ast, lhs, cur) {
-                    .Some(lv) => eval_owned(source, ast, rhs, lv, next_depth, max_depth)?,
-                    .None => eval_owned(source, ast, rhs, .Null, next_depth, max_depth)?,
+                    .Some(lv) => eval_owned(mut ctx, source, ast, meta, rhs, lv, next_depth)?,
+                    .None => eval_owned(mut ctx, source, ast, meta, rhs, .Null, next_depth)?,
                 }
             }
-            let left: std.json.Value = eval_owned(source, ast, lhs, cur, next_depth, max_depth)?
-            eval_owned(source, ast, rhs, left, next_depth, max_depth)?
+            // Zero-clone `max_by(arr_view, &k).rhs` / `min_by` / `max` / `min`!
+            let lhs_idx: u64 = lhs.index.to_u64()
+            match ast.nodes[lhs_idx] {
+                .Function { offset, args_start, args_len, .. } => {
+                    let fn_id: u32 = node_fn_id(meta, lhs_idx)
+                    if (fn_id == FN_MAX_BY || fn_id == FN_MIN_BY) && args_len == 2u32 {
+                        let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                        let a1: NodeId = ast.child_ids[args_start.to_u64() + 1u64]
+                        if is_view_node(meta, a0) {
+                            match unwrap_expref_arg(ast, a1) {
+                                .Some(expr_node) => {
+                                    return match eval_view_path(ast, a0, cur) {
+                                        .Some(.List { items }) => {
+                                            let vs: [std.json.Value] = items.view_of()
+                                            let empty: [u64] = []
+                                            let win: Option<u64> = find_min_or_max_by_index(
+                                                mut ctx, source, ast, meta, offset, expr_node,
+                                                vs, empty, false, fn_id == FN_MAX_BY, next_depth + 1u64,
+                                            )?
+                                            match win {
+                                                .Some(bi) => eval_owned(mut ctx, source, ast, meta, rhs, vs[bi], next_depth)?,
+                                                .None => eval_owned(mut ctx, source, ast, meta, rhs, .Null, next_depth)?,
+                                            }
+                                        },
+                                        .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", value_type(other), 0u64)),
+                                        .None => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", .Null, 0u64)),
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
+                    } else if (fn_id == FN_MAX || fn_id == FN_MIN) && args_len == 1u32 {
+                        let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                        if is_view_node(meta, a0) {
+                            return match eval_view_path(ast, a0, cur) {
+                                .Some(.List { items }) => {
+                                    let vs: [std.json.Value] = items.view_of()
+                                    let empty: [u64] = []
+                                    let win: Option<u64> = try {
+                                        find_min_or_max_index(vs, empty, false, fn_id == FN_MAX)?
+                                    } catch {
+                                        e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
+                                    }
+                                    match win {
+                                        .Some(bi) => eval_owned(mut ctx, source, ast, meta, rhs, vs[bi], next_depth)?,
+                                        .None => eval_owned(mut ctx, source, ast, meta, rhs, .Null, next_depth)?,
+                                    }
+                                },
+                                .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array[string]|array[number]", value_type(other), 0u64)),
+                                .None => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array[string]|array[number]", .Null, 0u64)),
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+            let left: std.json.Value = eval_owned(mut ctx, source, ast, meta, lhs, cur, next_depth)?
+            eval_owned(mut ctx, source, ast, meta, rhs, left, next_depth)?
+        },
+        .Pipe { lhs, rhs, .. } => {
+            let stages: [u32; 16] = [0u32; 16]
+            let scnt: u64 = collect_pipe_stages(ast, node_id, mut stages)
+            if scnt >= 2u64 {
+                return eval_pipe_stages(mut ctx, source, ast, meta, stages, scnt, cur, depth)?
+            }
+            if is_view_node(meta, lhs) {
+                return match eval_view_path(ast, lhs, cur) {
+                    .Some(lv) => eval_owned(mut ctx, source, ast, meta, rhs, lv, next_depth)?,
+                    .None => eval_owned(mut ctx, source, ast, meta, rhs, .Null, next_depth)?,
+                }
+            }
+            let left: std.json.Value = eval_owned(mut ctx, source, ast, meta, lhs, cur, next_depth)?
+            eval_owned(mut ctx, source, ast, meta, rhs, left, next_depth)?
         },
         .Or { lhs, rhs, .. } => {
-            if is_view_path(ast, lhs) {
+            if is_view_node(meta, lhs) {
                 match eval_view_path(ast, lhs, cur) {
                     .Some(lv) => if is_truthy(lv) { return lv.to_owned() },
                     .None => (),
                 }
-                return eval_owned(source, ast, rhs, cur, next_depth, max_depth)?
+                return eval_owned(mut ctx, source, ast, meta, rhs, cur, next_depth)?
             }
-            let left: std.json.Value = eval_owned(source, ast, lhs, cur, next_depth, max_depth)?
+            let left: std.json.Value = eval_owned(mut ctx, source, ast, meta, lhs, cur, next_depth)?
             if is_truthy(left) {
                 move left
             } else {
-                eval_owned(source, ast, rhs, cur, next_depth, max_depth)?
+                eval_owned(mut ctx, source, ast, meta, rhs, cur, next_depth)?
             }
         },
         .And { lhs, rhs, .. } => {
-            if is_view_path(ast, lhs) {
+            if is_view_node(meta, lhs) {
                 match eval_view_path(ast, lhs, cur) {
                     .Some(lv) => if !is_truthy(lv) { return lv.to_owned() },
                     .None => return .Null,
                 }
-                return eval_owned(source, ast, rhs, cur, next_depth, max_depth)?
+                return eval_owned(mut ctx, source, ast, meta, rhs, cur, next_depth)?
             }
-            let left: std.json.Value = eval_owned(source, ast, lhs, cur, next_depth, max_depth)?
+            let left: std.json.Value = eval_owned(mut ctx, source, ast, meta, lhs, cur, next_depth)?
             if !is_truthy(left) {
                 move left
             } else {
-                eval_owned(source, ast, rhs, cur, next_depth, max_depth)?
+                eval_owned(mut ctx, source, ast, meta, rhs, cur, next_depth)?
             }
         },
         .Not { node, .. } => {
-            .Bool { value: !eval_truthy(source, ast, node, cur, next_depth, max_depth)? }
+            .Bool { value: !eval_truthy(mut ctx, source, ast, meta, node, cur, next_depth)? }
         },
         .Condition { predicate, then_node, .. } => {
-            if eval_truthy(source, ast, predicate, cur, next_depth, max_depth)? {
-                eval_owned(source, ast, then_node, cur, next_depth, max_depth)?
+            if eval_truthy(mut ctx, source, ast, meta, predicate, cur, next_depth)? {
+                eval_owned(mut ctx, source, ast, meta, then_node, cur, next_depth)?
             } else {
                 .Null
             }
         },
         .Comparison { comparator, lhs, rhs, .. } => {
-            match eval_comparison(source, ast, comparator, lhs, rhs, cur, next_depth, max_depth)? {
+            match eval_comparison(mut ctx, source, ast, meta, comparator, lhs, rhs, cur, next_depth)? {
                 .Some(b) => .Bool { value: b },
                 .None => .Null,
             }
         },
         .ObjectValues { node, .. } => {
-            if is_view_path(ast, node) {
+            if is_view_node(meta, node) {
                 return match eval_view_path(ast, node, cur) {
                     .Some(.Object { keys, values }) => eval_object_values_borrowed(keys, values),
                     _ => .Null,
                 }
             }
-            let subj: std.json.Value = eval_owned(source, ast, node, cur, next_depth, max_depth)?
+            let subj: std.json.Value = eval_owned(mut ctx, source, ast, meta, node, cur, next_depth)?
             match subj {
                 .Object { keys, values } => eval_object_values_borrowed(keys, values),
                 _ => .Null,
             }
         },
         .Projection { lhs, rhs, .. } => {
-            if is_view_path(ast, lhs) {
+            if is_view_node(meta, lhs) {
                 return match eval_view_path(ast, lhs, cur) {
-                    .Some(.List { items }) => eval_projection_items(source, ast, rhs, items, next_depth, max_depth)?,
+                    .Some(.List { items }) => {
+                        let empty: [u64] = []
+                        eval_projection_seq(mut ctx, source, ast, meta, rhs, items.view_of(), empty, false, next_depth)?
+                    },
                     _ => .Null,
                 }
             }
-            let left: std.json.Value = eval_owned(source, ast, lhs, cur, next_depth, max_depth)?
+            // Fused `Slice`, `ObjectValues`, `Flatten` directly inside `Projection` (ZERO intermediate clones!)
+            match ast.nodes[lhs.index.to_u64()] {
+                .Slice { offset, start, stop, step } => {
+                    if step == 0i32 {
+                        fail ctx_fail_runtime(mut ctx, source, offset, .InvalidSlice)
+                    }
+                    return match cur {
+                        .List { items } => {
+                            let empty: [u64] = []
+                            eval_projection_slice(
+                                mut ctx, source, ast, meta, start, stop, step, rhs,
+                                items.view_of(), empty, false, next_depth,
+                            )?
+                        },
+                        _ => .Null,
+                    }
+                },
+                .ObjectValues { node: obj_node, .. } => {
+                    if is_view_node(meta, obj_node) {
+                        return match eval_view_path(ast, obj_node, cur) {
+                            .Some(.Object { keys, values }) => {
+                                let indices: Vec<u64> = unique_object_indices(keys, values)
+                                eval_projection_seq(mut ctx, source, ast, meta, rhs, values.view_of(), indices.view_of(), true, next_depth)?
+                            },
+                            _ => .Null,
+                        }
+                    }
+                },
+                .Flatten { node: flat_src, .. } => {
+                    if is_view_node(meta, flat_src) {
+                        return match eval_view_path(ast, flat_src, cur) {
+                            .Some(.List { items }) => eval_flatten_proj_items(mut ctx, source, ast, meta, items, rhs, next_depth)?,
+                            _ => .Null,
+                        }
+                    }
+                    // Fused `arr[*].sub[].rhs`
+                    match ast.nodes[flat_src.index.to_u64()] {
+                        .Projection { lhs: arr_n, rhs: sub_n, .. } => {
+                            if is_view_node(meta, arr_n) && is_view_node(meta, sub_n) {
+                                return match eval_view_path(ast, arr_n, cur) {
+                                    .Some(.List { items }) => eval_flatten_proj_view(
+                                        mut ctx, source, ast, meta, items, sub_n, rhs,
+                                        false, 0u64, 0u64, 1u64, next_depth,
+                                    )?,
+                                    _ => .Null,
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                },
+                _ => (),
+            }
+            let left: std.json.Value = eval_owned(mut ctx, source, ast, meta, lhs, cur, next_depth)?
             match left {
-                .List { items } => eval_projection_items(source, ast, rhs, items, next_depth, max_depth)?,
+                .List { items } => {
+                    let empty: [u64] = []
+                    eval_projection_seq(mut ctx, source, ast, meta, rhs, items.view_of(), empty, false, next_depth)?
+                },
                 _ => .Null,
             }
         },
         .Flatten { node, .. } => {
-            if is_view_path(ast, node) {
+            if is_view_node(meta, node) {
                 return match eval_view_path(ast, node, cur) {
                     .Some(.List { items }) => eval_flatten_items(items),
                     _ => .Null,
                 }
             }
-            let left: std.json.Value = eval_owned(source, ast, node, cur, next_depth, max_depth)?
+            let left: std.json.Value = eval_owned(mut ctx, source, ast, meta, node, cur, next_depth)?
             match left {
                 .List { items } => eval_flatten_items(items),
                 _ => .Null,
@@ -416,7 +2558,7 @@ priv fn eval_owned(
         },
         .Slice { offset, start, stop, step } => {
             if step == 0i32 {
-                fail JmespathError.runtime(source, offset, .InvalidSlice)
+                fail ctx_fail_runtime(mut ctx, source, offset, .InvalidSlice)
             }
             match cur {
                 .List { items } => .List { items: eval_slice_buf(items, start, stop, step) },
@@ -432,8 +2574,7 @@ priv fn eval_owned(
             let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
             out.reserve(cnt)
             for i in 0u64..cnt {
-                let child_id: NodeId = ast.child_ids[s + i]
-                out.push(eval_owned(source, ast, child_id, cur, next_depth, max_depth)?)
+                out.push(eval_child_fast(mut ctx, source, ast, meta, ast.child_ids[s + i], cur, next_depth)?)
             }
             .List { items: move out }
         },
@@ -441,25 +2582,49 @@ priv fn eval_owned(
             if cur is .Null {
                 return .Null
             }
+            let flags: u32 = meta.node_meta[idx]
             let s: u64 = start.to_u64()
             let cnt: u64 = len.to_u64()
+            if (flags & NF_UNIQUE_HASH) != 0u32 {
+                if (flags & NF_HAS_AGG) != 0u32 && cnt >= 2u64 && cnt <= 8u64 {
+                    match try_eval_multihash_fused_aggs(mut ctx, source, ast, meta, s, cnt, cur, next_depth)? {
+                        .Some(fused_obj) => return move fused_obj,
+                        .None => (),
+                    }
+                }
+                let out_keys: buf<str> = std.buf.new<str>()
+                let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                out_keys.reserve(cnt)
+                out_vals.reserve(cnt)
+                for i in 0u64..cnt {
+                    let kvp = ast.kvps[s + i]
+                    let v: std.json.Value = eval_child_fast(mut ctx, source, ast, meta, kvp.value, cur, next_depth)?
+                    out_keys.push(kvp.key.clone())
+                    out_vals.push(move v)
+                }
+                return .Object { keys: move out_keys, values: move out_vals }
+            }
             let acc: ObjectAcc = ObjectAcc.new()
             for i in 0u64..cnt {
                 let kvp = ast.kvps[s + i]
-                let v: std.json.Value = eval_owned(source, ast, kvp.value, cur, next_depth, max_depth)?
+                let v: std.json.Value = eval_child_fast(mut ctx, source, ast, meta, kvp.value, cur, next_depth)?
                 acc.set(kvp.key.clone(), move v)
             }
             acc.finish()
         },
         .Expref { offset, .. } => {
-            fail JmespathError.runtime(source, offset, .InvalidType {
+            fail ctx_fail_runtime(mut ctx, source, offset, .InvalidType {
                 expected: "json",
                 actual: "expref",
                 position: 0u64,
             })
         },
         .Function { offset, name, args_start, args_len } => {
-            eval_function_call(source, ast, offset, name, args_start.to_u64(), args_len.to_u64(), cur, next_depth, max_depth)?
+            let fn_id: u32 = node_fn_id(meta, idx)
+            eval_function_call(
+                mut ctx, source, ast, meta, offset, name, fn_id,
+                args_start.to_u64(), args_len.to_u64(), cur, next_depth,
+            )?
         },
     }
 }

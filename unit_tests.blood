@@ -251,6 +251,27 @@ test "spec edge cases: strict to_number, Unicode reverse/length, ordering, and n
     assert json_equal(search("a", dup_doc)?, std.json.Value.from_i64(3i64))
     assert json_equal(search("length(@)", dup_doc)?, std.json.Value.from_i64(2i64))
     assert json_equal(search("sort(keys(@))", dup_doc)?, std.json.Value.parse("[\"a\",\"b\"]")?)
+
+    // Heterogeneous arrays, duplicate-key elements, 3-digit integers (8/9 digits), and Top-K stability
+    let het_doc: std.json.Value = std.json.Value.parse(
+        "{\"items\":[{\"active\":true,\"id\":\"a\",\"v\":185,\"w\":10},{\"v\":289,\"active\":false,\"id\":\"b\",\"w\":20},{\"active\":false,\"active\":true,\"id\":\"c\",\"v\":185,\"w\":30},{\"active\":true,\"id\":\"d\",\"v\":348,\"w\":40},{\"active\":true,\"id\":\"e\",\"v\":95,\"w\":50}]}"
+    )?
+    assert json_equal(
+        search("{s: sum(items[*].v), a: avg(items[?active].w), n: length(items)}", het_doc)?,
+        std.json.Value.parse("{\"s\":1102,\"a\":32.5,\"n\":5}")?,
+    )
+    assert json_equal(
+        search("items[?active && v >= `185`].[id, v]", het_doc)?,
+        std.json.Value.parse("[[\"a\",185],[\"c\",185],[\"d\",348]]")?,
+    )
+    assert json_equal(
+        search("sort_by(items, &v) | [:3].[id, v]", het_doc)?,
+        std.json.Value.parse("[[\"e\",95],[\"a\",185],[\"c\",185]]")?,
+    )
+    assert json_equal(
+        search("map(&not_null(missing, id, v), items)", het_doc)?,
+        std.json.Value.parse("[\"a\",\"b\",\"c\",\"d\",\"e\"]")?,
+    )
 }
 
 test "large objects: SecureMap path (>16 keys) for equality, merge, keys, values, multihash" {

@@ -11,10 +11,11 @@ pub fn compile(expr: str) -> Expression fails { JmespathError } {
 
 /// Compiles a JMESPath expression string with custom `EvalOptions` (e.g. `max_depth`).
 pub fn compile_with_options(expr: str, options: EvalOptions) -> Expression fails { JmespathError } {
-    let ast: Ast = parse_with_depth(expr, options.max_depth)?
+    let (ast, meta) = parse_compiled(expr, options.max_depth)?
     Expression {
         source: expr.clone(),
         ast: move ast,
+        meta: move meta,
     }
 }
 
@@ -23,7 +24,7 @@ pub fn compile_with_options(expr: str, options: EvalOptions) -> Expression fails
 /// or `e`'s literal pool, or `.None` if the result is `null` or requires owned materialization
 /// (use `Expression.is_view_only()` to check statically).
 pub fn Expression.search_view(e: Expression, data: std.json.Value) -> Option<view std.json.Value> from { e, data } {
-    if is_view_path(e.ast, e.ast.root) {
+    if is_view_node(e.meta, e.ast.root) {
         eval_view_path(e.ast, e.ast.root, data)
     } else {
         .None
@@ -31,13 +32,14 @@ pub fn Expression.search_view(e: Expression, data: std.json.Value) -> Option<vie
 }
 
 /// Returns `true` if `e` is a pure view-navigating path that `search_view` resolves with zero clones.
+@inline
 pub fn Expression.is_view_only(e: Expression) -> bool {
-    is_view_path(e.ast, e.ast.root)
+    is_view_node(e.meta, e.ast.root)
 }
 
 /// Evaluates `e` against `data` using all 26 built-in JMESPath functions and returns an owned
-/// `std.json.Value`. Pure path prefixes and filter predicates borrow directly from `data` without
-/// cloning intermediate subtrees.
+/// `std.json.Value`. Pure path prefixes, filters, projections, slices, and sort pipelines borrow
+/// directly from `data` without cloning intermediate subtrees.
 pub fn Expression.search(e: Expression, data: std.json.Value) -> std.json.Value fails { JmespathError } {
     e.search_with_options(data, EvalOptions.default())?
 }
@@ -48,6 +50,12 @@ pub fn Expression.search_with_options(
     data: std.json.Value,
     options: EvalOptions,
 ) -> std.json.Value fails { JmespathError } {
+    if is_view_node(e.meta, e.ast.root) {
+        return match eval_view_path(e.ast, e.ast.root, data) {
+            .Some(v) => v.to_owned(),
+            .None => .Null,
+        }
+    }
     provide { NoCustomFunctions } {
         e.search_with_custom_options(data, options)?
     }
@@ -68,13 +76,21 @@ pub fn Expression.search_with_custom_options(
     data: std.json.Value,
     options: EvalOptions,
 ) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
-    if is_view_path(e.ast, e.ast.root) {
+    if is_view_node(e.meta, e.ast.root) {
         return match eval_view_path(e.ast, e.ast.root, data) {
             .Some(v) => v.to_owned(),
             .None => .Null,
         }
     }
-    eval_owned(e.source, e.ast, e.ast.root, data, 0u64, options.max_depth)?
+    let ctx: EvalCtx = EvalCtx { max_depth: options.max_depth, err: .None }
+    try {
+        eval_owned(mut ctx, e.source, e.ast, e.meta, e.ast.root, data, 0u64)?
+    } catch {
+        _ => match move ctx.err {
+            .Some(err) => fail move err,
+            .None => fail JmespathError.runtime(e.source, 0u64, .InvalidValue { message: "evaluation failed" }),
+        },
+    }
 }
 
 /// Evaluates `e` against a raw RFC 8259 JSON string `json_str`.

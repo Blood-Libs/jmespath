@@ -104,6 +104,120 @@ pub fn Ast.node_count(a: Ast) -> u64 {
     a.nodes.len()
 }
 
+/// Internal pre-resolved built-in function identifiers (0 = custom / non-builtin).
+priv const FN_CUSTOM: u32 = 0u32
+priv const FN_ABS: u32 = 1u32
+priv const FN_AVG: u32 = 2u32
+priv const FN_CEIL: u32 = 3u32
+priv const FN_CONTAINS: u32 = 4u32
+priv const FN_ENDS_WITH: u32 = 5u32
+priv const FN_FLOOR: u32 = 6u32
+priv const FN_JOIN: u32 = 7u32
+priv const FN_KEYS: u32 = 8u32
+priv const FN_LENGTH: u32 = 9u32
+priv const FN_MAP: u32 = 10u32
+priv const FN_MAX: u32 = 11u32
+priv const FN_MAX_BY: u32 = 12u32
+priv const FN_MERGE: u32 = 13u32
+priv const FN_MIN: u32 = 14u32
+priv const FN_MIN_BY: u32 = 15u32
+priv const FN_NOT_NULL: u32 = 16u32
+priv const FN_REVERSE: u32 = 17u32
+priv const FN_SORT: u32 = 18u32
+priv const FN_SORT_BY: u32 = 19u32
+priv const FN_STARTS_WITH: u32 = 20u32
+priv const FN_SUM: u32 = 21u32
+priv const FN_TO_ARRAY: u32 = 22u32
+priv const FN_TO_NUMBER: u32 = 23u32
+priv const FN_TO_STRING: u32 = 24u32
+priv const FN_TYPE: u32 = 25u32
+priv const FN_VALUES: u32 = 26u32
+
+/// Precomputed per-node bitflags packed in low 8 bits of `AstMeta.node_meta` (high bits hold `fn_id << 8`).
+priv const NF_VIEW_PATH: u32 = 1u32
+priv const NF_PURE: u32 = 2u32
+priv const NF_UNIQUE_HASH: u32 = 4u32
+priv const NF_IDENTITY: u32 = 8u32
+priv const NF_FIELD: u32 = 16u32
+priv const NF_HAS_AGG: u32 = 32u32
+
+/// Resolves a JMESPath function name to its compile-time built-in ID (0 if custom).
+@inline
+priv fn resolve_builtin_id(name: str) -> u32 {
+    match name.len() {
+        3u64 => {
+            if name == "abs" { FN_ABS }
+            else if name == "avg" { FN_AVG }
+            else if name == "map" { FN_MAP }
+            else if name == "max" { FN_MAX }
+            else if name == "min" { FN_MIN }
+            else if name == "sum" { FN_SUM }
+            else { FN_CUSTOM }
+        },
+        4u64 => {
+            if name == "ceil" { FN_CEIL }
+            else if name == "join" { FN_JOIN }
+            else if name == "keys" { FN_KEYS }
+            else if name == "sort" { FN_SORT }
+            else if name == "type" { FN_TYPE }
+            else { FN_CUSTOM }
+        },
+        5u64 => {
+            if name == "floor" { FN_FLOOR }
+            else if name == "merge" { FN_MERGE }
+            else { FN_CUSTOM }
+        },
+        6u64 => {
+            if name == "length" { FN_LENGTH }
+            else if name == "max_by" { FN_MAX_BY }
+            else if name == "min_by" { FN_MIN_BY }
+            else if name == "values" { FN_VALUES }
+            else { FN_CUSTOM }
+        },
+        7u64 => {
+            if name == "reverse" { FN_REVERSE }
+            else if name == "sort_by" { FN_SORT_BY }
+            else { FN_CUSTOM }
+        },
+        8u64 => {
+            if name == "contains" { FN_CONTAINS }
+            else if name == "not_null" { FN_NOT_NULL }
+            else if name == "to_array" { FN_TO_ARRAY }
+            else { FN_CUSTOM }
+        },
+        9u64 => {
+            if name == "ends_with" { FN_ENDS_WITH }
+            else if name == "to_number" { FN_TO_NUMBER }
+            else if name == "to_string" { FN_TO_STRING }
+            else { FN_CUSTOM }
+        },
+        11u64 => {
+            if name == "starts_with" { FN_STARTS_WITH }
+            else { FN_CUSTOM }
+        },
+        _ => FN_CUSTOM,
+    }
+}
+
+/// Pre-parsed scalar classification of a compiled `Ast.literals` entry.
+@derive(Copy, std.Eq, std.Show)
+priv enum LitInfo {
+    Other,
+    Null,
+    Bool { val: bool },
+    Int { val: i64 },
+    Float { bits: u64 },
+    Str,
+}
+
+/// Precomputed evaluation metadata built inline during single-pass parsing.
+/// Each `node_meta[i]` packs `flags` (bits 0..7) and `builtin_fn_id` (bits 8..15) in one `u32`.
+@derive(std.Eq, std.Show)
+priv struct AstMeta {
+    priv node_meta: Vec<u32>,
+    priv lit_info: Vec<LitInfo>,
+}
+
 /// A compiled, reusable JMESPath expression.
 ///
 /// Compile once with `jmespath.compile(expr)` and evaluate many times against
@@ -112,6 +226,7 @@ pub fn Ast.node_count(a: Ast) -> u64 {
 pub struct Expression {
     priv source: str,
     priv ast: Ast,
+    priv meta: AstMeta,
 }
 
 /// Returns the original JMESPath source string of `e`.

@@ -44,6 +44,7 @@ pub fn is_truthy(v: std.json.Value) -> bool {
 }
 
 /// Zero-allocation fast path parsing a plain integer JSON number (<= 18 digits) into `i64`.
+/// Unrolls common 1..4 digit positive integers with single-branch unsigned digit checks.
 @inline
 @overflow(wrap)
 pub fn parse_fast_i64(text: str) -> Option<i64> {
@@ -52,53 +53,479 @@ pub fn parse_fast_i64(text: str) -> Option<i64> {
     if n == 0u64 {
         return .None
     }
-    let i: u64 = 0u64
-    let neg: bool = false
-    if b[0] == '-' {
-        neg = true
-        i = 1u64
-        if i >= n {
+    let b0: u8 = b[0]
+    if n == 1u64 {
+        let d0: u8 = b0 - '0'
+        if d0 <= 9u8 {
+            return .Some(d0.to_i64())
+        }
+        return .None
+    }
+    let d0: u8 = b0 - '0'
+    if d0 >= 1u8 && d0 <= 9u8 {
+        if n == 2u64 {
+            let d1: u8 = b[1] - '0'
+            if d1 <= 9u8 {
+                return .Some((d0.to_i64() * 10i64) + d1.to_i64())
+            }
             return .None
         }
+        if n == 3u64 {
+            let d1: u8 = b[1] - '0'
+            let d2: u8 = b[2] - '0'
+            if d1 <= 9u8 && d2 <= 9u8 {
+                return .Some((d0.to_i64() * 100i64) + (d1.to_i64() * 10i64) + d2.to_i64())
+            }
+            return .None
+        }
+        if n == 4u64 {
+            let d1: u8 = b[1] - '0'
+            let d2: u8 = b[2] - '0'
+            let d3: u8 = b[3] - '0'
+            if d1 <= 9u8 && d2 <= 9u8 && d3 <= 9u8 {
+                return .Some((d0.to_i64() * 1000i64) + (d1.to_i64() * 100i64) + (d2.to_i64() * 10i64) + d3.to_i64())
+            }
+            return .None
+        }
+        if n > 18u64 {
+            return .None
+        }
+        let acc: i64 = d0.to_i64()
+        let i: u64 = 1u64
+        while i < n {
+            let d: u8 = b[i] - '0'
+            if d > 9u8 {
+                return .None
+            }
+            acc = acc * 10i64 + d.to_i64()
+            i += 1u64
+        }
+        return .Some(acc)
     }
-    let digits: u64 = n - i
+    if b0 != '-' {
+        return .None
+    }
+    let digits: u64 = n - 1u64
     if digits > 18u64 {
         return .None
     }
-    let first: u8 = b[i]
-    if first == '0' {
-        if digits == 1u64 {
-            return .Some(0i64)
-        }
+    let f1: u8 = b[1] - '0'
+    if f1 == 0u8 {
+        return if digits == 1u64 { .Some(0i64) } else { .None }
+    }
+    if f1 > 9u8 {
         return .None
     }
-    if first < '1' || first > '9' {
-        return .None
-    }
-    let acc: i64 = (first - '0').to_i64()
-    i += 1u64
+    let acc: i64 = f1.to_i64()
+    let i: u64 = 2u64
     while i < n {
-        let c: u8 = b[i]
-        if c < '0' || c > '9' {
+        let d: u8 = b[i] - '0'
+        if d > 9u8 {
             return .None
         }
-        acc = acc * 10i64 + (c - '0').to_i64()
+        acc = acc * 10i64 + d.to_i64()
         i += 1u64
     }
-    .Some(if neg { 0i64 - acc } else { acc })
+    .Some(0i64 - acc)
+}
+
+/// Exact IEEE-754 powers of 10 (`10^0 .. 10^22`), all exactly representable in `f64`.
+priv const POW10_F64: [f64; 23] = [
+    1.0,
+    10.0,
+    100.0,
+    1000.0,
+    10000.0,
+    100000.0,
+    1000000.0,
+    10000000.0,
+    100000000.0,
+    1000000000.0,
+    10000000000.0,
+    100000000000.0,
+    1000000000000.0,
+    10000000000000.0,
+    100000000000000.0,
+    1000000000000000.0,
+    10000000000000000.0,
+    100000000000000000.0,
+    1000000000000000000.0,
+    10000000000000000000.0,
+    100000000000000000000.0,
+    1000000000000000000000.0,
+    10000000000000000000000.0,
+]
+
+/// Single-pass zero-allocation exact IEEE-754 parser for plain JSON integers and decimal numbers
+/// (`<= 15` significant digits and `<= 22` fractional digits, where Clinger's theorem guarantees
+/// bit-identical rounding to `strtod`). Returns `.None` for exponents or wider inputs so callers
+/// fall back to `std.json.decode<f64>`.
+@inline
+@overflow(wrap)
+priv fn parse_fast_f64(text: str) -> Option<f64> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let b0: u8 = b[0]
+    if n == 1u64 {
+        let d0: u8 = b0 - '0'
+        return if d0 <= 9u8 { .Some(d0.to_f64()) } else { .None }
+    }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if b0 == '-' {
+        neg = true
+        i = 1u64
+    }
+    let first: u8 = b[i]
+    let mantissa: u64 = 0u64
+    let sig_digits: u64 = 0u64
+    if first == '0' {
+        i += 1u64
+        if i == n {
+            return .Some(if neg { -0.0 } else { 0.0 })
+        }
+        if b[i] != '.' {
+            return .None
+        }
+    } else {
+        let fd: u8 = first - '0'
+        if fd < 1u8 || fd > 9u8 {
+            return .None
+        }
+        mantissa = fd.to_u64()
+        sig_digits = 1u64
+        i += 1u64
+        while i < n {
+            let d: u8 = b[i] - '0'
+            if d <= 9u8 {
+                sig_digits += 1u64
+                if sig_digits > 15u64 {
+                    return .None
+                }
+                mantissa = mantissa * 10u64 + d.to_u64()
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i == n {
+            let fv: f64 = mantissa.to_f64()
+            return .Some(if neg { 0.0 - fv } else { fv })
+        }
+        if b[i] != '.' {
+            return .None
+        }
+    }
+    // Fractional part: `b[i] == '.'`
+    i += 1u64
+    if i >= n {
+        return .None
+    }
+    let d_first: u8 = b[i] - '0'
+    if d_first > 9u8 {
+        return .None
+    }
+    // Fast path for 1-digit and 2-digit decimals (e.g. `16.5`, `1.25`, `7.5`)
+    let frac_len: u64 = n - i
+    if frac_len == 1u64 && sig_digits < 15u64 {
+        let m1: u64 = mantissa * 10u64 + d_first.to_u64()
+        let fv: f64 = m1.to_f64() / 10.0
+        return .Some(if neg { -fv } else { fv })
+    }
+    if frac_len == 2u64 && sig_digits < 14u64 {
+        let d_second: u8 = b[i + 1u64] - '0'
+        if d_second <= 9u8 {
+            let m2: u64 = mantissa * 100u64 + d_first.to_u64() * 10u64 + d_second.to_u64()
+            let fv: f64 = m2.to_f64() / 100.0
+            return .Some(if neg { -fv } else { fv })
+        }
+    }
+    let frac_digits: u64 = 0u64
+    while i < n {
+        let d: u8 = b[i] - '0'
+        if d > 9u8 {
+            return .None
+        }
+        if mantissa != 0u64 || d != 0u8 {
+            sig_digits += 1u64
+            if sig_digits > 15u64 {
+                return .None
+            }
+            mantissa = mantissa * 10u64 + d.to_u64()
+        }
+        frac_digits += 1u64
+        if frac_digits > 22u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    let fv: f64 = if mantissa == 0u64 {
+        0.0
+    } else {
+        mantissa.to_f64() / POW10_F64[frac_digits]
+    }
+    .Some(if neg { -fv } else { fv })
 }
 
 /// Parses a `std.json.Number` text as finite `f64`, returning `.None` if non-finite or malformed.
 @inline
 pub fn number_to_f64(text: str) -> Option<f64> {
-    match parse_fast_i64(text) {
-        .Some(v) => .Some(v.to_f64()),
+    match parse_fast_f64(text) {
+        .Some(v) => .Some(v),
         .None => try {
             let f: f64 = std.json.decode<f64>(text)?
             if std.f64.is_finite(f) { .Some(f) } else { .None }
         } catch {
             std.json.Bad { .. } => .None,
         },
+    }
+}
+
+/// Compares a JSON number text against a pre-parsed `i64` constant.
+@inline
+priv fn number_cmp_i64(a: str, rhs: i64) -> Ordering {
+    match parse_fast_i64(a) {
+        .Some(ia) => {
+            if ia < rhs { Ordering.Less }
+            else if ia > rhs { Ordering.Greater }
+            else { Ordering.Equal }
+        },
+        .None => match number_to_f64(a) {
+            .Some(fa) => {
+                let fb: f64 = rhs.to_f64()
+                if fa < fb { Ordering.Less }
+                else if fa > fb { Ordering.Greater }
+                else { Ordering.Equal }
+            },
+            .None => Ordering.Equal,
+        },
+    }
+}
+
+/// Compares a JSON number text for JMESPath numerical equality against a pre-parsed `i64`.
+@inline
+priv fn number_eq_i64(a: str, rhs: i64) -> bool {
+    match parse_fast_i64(a) {
+        .Some(ia) => ia == rhs,
+        .None => match number_to_f64(a) {
+            .Some(fa) => float_eq(fa, rhs.to_f64()),
+            .None => false,
+        },
+    }
+}
+
+/// Compares a `std.json.Value` against a pre-parsed `i64` literal.
+@inline
+priv fn compare_value_i64(cmp: Comparator, a: std.json.Value, rhs: i64) -> Option<bool> {
+    match cmp {
+        .Equal => .Some(match a {
+            .Number { value } => number_eq_i64(value.text, rhs),
+            _ => false,
+        }),
+        .NotEqual => .Some(match a {
+            .Number { value } => !number_eq_i64(value.text, rhs),
+            _ => true,
+        }),
+        .LessThan | .LessThanEqual | .GreaterThan | .GreaterThanEqual => match a {
+            .Number { value } => {
+                let ord: Ordering = number_cmp_i64(value.text, rhs)
+                .Some(match cmp {
+                    .LessThan => ord is Ordering.Less,
+                    .LessThanEqual => !(ord is Ordering.Greater),
+                    .GreaterThan => ord is Ordering.Greater,
+                    .GreaterThanEqual => !(ord is Ordering.Less),
+                    .Equal | .NotEqual => false,
+                })
+            },
+            _ => .None,
+        },
+    }
+}
+
+/// Compares a `std.json.Value` against a pre-parsed finite `f64` literal.
+@inline
+priv fn compare_value_f64(cmp: Comparator, a: std.json.Value, rhs: f64) -> Option<bool> {
+    match cmp {
+        .Equal => .Some(match a {
+            .Number { value } => match number_to_f64(value.text) {
+                .Some(fa) => float_eq(fa, rhs),
+                .None => false,
+            },
+            _ => false,
+        }),
+        .NotEqual => .Some(match a {
+            .Number { value } => match number_to_f64(value.text) {
+                .Some(fa) => !float_eq(fa, rhs),
+                .None => true,
+            },
+            _ => true,
+        }),
+        .LessThan | .LessThanEqual | .GreaterThan | .GreaterThanEqual => match a {
+            .Number { value } => match number_to_f64(value.text) {
+                .Some(fa) => .Some(match cmp {
+                    .LessThan => fa < rhs,
+                    .LessThanEqual => fa <= rhs,
+                    .GreaterThan => fa > rhs,
+                    .GreaterThanEqual => fa >= rhs,
+                    .Equal | .NotEqual => false,
+                }),
+                .None => .Some(false),
+            },
+            _ => .None,
+        },
+    }
+}
+
+/// Compares a `std.json.Value` against a string literal (fast path avoiding `json_equal`).
+@inline
+priv fn compare_value_str(cmp: Comparator, a: std.json.Value, rhs: str) -> Option<bool> {
+    match cmp {
+        .Equal => .Some(match a {
+            .Str { value } => value == rhs,
+            _ => false,
+        }),
+        .NotEqual => .Some(match a {
+            .Str { value } => value != rhs,
+            _ => true,
+        }),
+        .LessThan | .LessThanEqual | .GreaterThan | .GreaterThanEqual => .None,
+    }
+}
+
+/// Compares a `std.json.Value` against a bool literal.
+@inline
+priv fn compare_value_bool(cmp: Comparator, a: std.json.Value, rhs: bool) -> Option<bool> {
+    match cmp {
+        .Equal => .Some(match a {
+            .Bool { value } => value == rhs,
+            _ => false,
+        }),
+        .NotEqual => .Some(match a {
+            .Bool { value } => value != rhs,
+            _ => true,
+        }),
+        .LessThan | .LessThanEqual | .GreaterThan | .GreaterThanEqual => .None,
+    }
+}
+
+/// Compares a `std.json.Value` against a null literal.
+@inline
+priv fn compare_value_null(cmp: Comparator, a: std.json.Value) -> Option<bool> {
+    match cmp {
+        .Equal => .Some(a is .Null),
+        .NotEqual => .Some(!(a is .Null)),
+        .LessThan | .LessThanEqual | .GreaterThan | .GreaterThanEqual => .None,
+    }
+}
+
+/// Sentinel returned by `find_key_slot` when a key is absent from a template object.
+priv const SLOT_NONE: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// Returns `true` when `keys[0..n]` contains strictly distinct key names (no duplicate keys).
+/// Fast O(N) path checks strict ascending order (common for sorted JSON); falls back to O(N^2)
+/// pairwise check for small unsorted objects (`n <= 24`).
+priv fn keys_are_unique(keys: buf<str>, n: u64) -> bool {
+    if n > keys.len() {
+        return false
+    }
+    if n <= 1u64 {
+        return true
+    }
+    let sorted: bool = for i in 1u64..n {
+        if !(std.text.cmp(keys.get(i - 1u64), keys.get(i)) is Ordering.Less) {
+            break false
+        }
+    } else {
+        true
+    }
+    if sorted {
+        return true
+    }
+    if n > 24u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let ki: view str = keys.get(i)
+        for j in (i + 1u64)..n {
+            if keys.get(j) == ki {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when `keys` has exact length `tmpl_len` and identical keys in identical order
+/// to `tmpl[0..tmpl_len]`. Combined with `keys_are_unique(tmpl, tmpl_len)`, guarantees every key
+/// is unique and sits at its exact pre-resolved template slot index (100% RFC 8259 compliant).
+@inline
+priv fn keys_match_template(keys: buf<str>, tmpl: buf<str>, tmpl_len: u64) -> bool {
+    if keys.len() != tmpl_len || tmpl.len() < tmpl_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 4u64 <= tmpl_len {
+        if keys.get(i) != tmpl.get(i) { return false }
+        if keys.get(i + 1u64) != tmpl.get(i + 1u64) { return false }
+        if keys.get(i + 2u64) != tmpl.get(i + 2u64) { return false }
+        if keys.get(i + 3u64) != tmpl.get(i + 3u64) { return false }
+        i += 4u64
+    }
+    while i < tmpl_len {
+        if keys.get(i) != tmpl.get(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Finds the last-occurrence index of `key` in `keys[0..n]`, or `SLOT_NONE` if absent.
+@inline
+priv fn find_key_slot(keys: buf<str>, n: u64, key: str) -> u64 {
+    let kl: u64 = keys.len()
+    let i: u64 = if n < kl { n } else { kl }
+    while i >= 4u64 {
+        if keys.get(i - 1u64) == key { return i - 1u64 }
+        if keys.get(i - 2u64) == key { return i - 2u64 }
+        if keys.get(i - 3u64) == key { return i - 3u64 }
+        if keys.get(i - 4u64) == key { return i - 4u64 }
+        i -= 4u64
+    }
+    while i > 0u64 {
+        i -= 1u64
+        if keys.get(i) == key {
+            return i
+        }
+    }
+    SLOT_NONE
+}
+
+/// Inlined 4x-unrolled last-key-wins field lookup directly over `std.json.Value.Object` buffers.
+@inline
+priv fn obj_get_view(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } {
+    match v {
+        .Object { keys, values } => {
+            let kl: u64 = keys.len()
+            let vl: u64 = values.len()
+            let i: u64 = if kl < vl { kl } else { vl }
+            while i >= 4u64 {
+                if keys.get(i - 1u64) == key { return .Some(values.get(i - 1u64)) }
+                if keys.get(i - 2u64) == key { return .Some(values.get(i - 2u64)) }
+                if keys.get(i - 3u64) == key { return .Some(values.get(i - 3u64)) }
+                if keys.get(i - 4u64) == key { return .Some(values.get(i - 4u64)) }
+                i -= 4u64
+            }
+            while i > 0u64 {
+                i -= 1u64
+                if keys.get(i) == key {
+                    return .Some(values.get(i))
+                }
+            }
+            .None
+        },
+        _ => .None,
     }
 }
 

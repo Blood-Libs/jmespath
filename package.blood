@@ -1,7 +1,7 @@
 /// Pure Blood implementation of the JMESPath query language for JSON.
 Package {
     name: "jmespath"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

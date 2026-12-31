@@ -1,8 +1,9 @@
 /// Custom function extension service, argument validation helpers, and all 26 JMESPath built-in functions.
 ///
-/// Built-in functions accept AST argument `NodeId` slices directly so view-path arguments
-/// (like `length(items)`, `sum(numbers)`, `sort_by(people, &age)`, `keys(obj)`) are read
-/// zero-copy from the input `std.json.Value` without cloning the argument container first.
+/// Built-in functions dispatch in O(1) via pre-resolved `BuiltinId`s from `AstMeta`, operate directly
+/// on borrowed `std.json.Value` views and zero-copy borrowed sequences `(base, indices, use_idx)`,
+/// stream `sum`/`avg` directly over pure projections without intermediate lists, and use integer fast
+/// paths for `sort`/`sort_by`/`min_by`/`max_by`.
 namespace jmespath
 
 /// Service for user-defined custom JMESPath functions.
@@ -175,28 +176,30 @@ priv fn unwrap_expref_arg(ast: Ast, arg_id: NodeId) -> Option<NodeId> {
 /// Evaluates an argument `NodeId` that may be an `Expref` or a JSON value, failing if an
 /// unexpected `Expref` is passed where a JSON value is expected (with the exact expected type).
 priv fn eval_arg_json(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
+    meta: AstMeta,
     offset: u64,
     arg_id: NodeId,
     expected: str,
     pos: u64,
     cur: std.json.Value,
     depth: u64,
-    max_depth: u64,
-) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
     if ast.nodes[arg_id.index.to_u64()] is .Expref { .. } {
-        fail JmespathError.runtime(source, offset, err_invalid_type(expected, .Expref, pos))
+        fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type(expected, .Expref, pos))
     }
-    eval_owned(source, ast, arg_id, cur, depth, max_depth)?
+    eval_owned(mut ctx, source, ast, meta, arg_id, cur, depth)?
 }
 
 /// Validates that `v` is `array[number]` at `position`.
 priv fn require_number_array_val(v: std.json.Value, position: u64) fails { RuntimeError } {
     match v {
         .List { items } => {
-            for i in 0u64..items.len() {
-                if !(items.get(i) is .Number { .. }) {
+            let vs: [std.json.Value] = items.view_of()
+            for i in 0u64..vs.len() {
+                if !(vs[i] is .Number { .. }) {
                     fail err_invalid_type("array[number]", .Array, position)
                 }
             }
@@ -209,8 +212,9 @@ priv fn require_number_array_val(v: std.json.Value, position: u64) fails { Runti
 priv fn require_string_array_val(v: std.json.Value, position: u64) fails { RuntimeError } {
     match v {
         .List { items } => {
-            for i in 0u64..items.len() {
-                if !(items.get(i) is .Str { .. }) {
+            let vs: [std.json.Value] = items.view_of()
+            for i in 0u64..vs.len() {
+                if !(vs[i] is .Str { .. }) {
                     fail err_invalid_type("array[string]", .Array, position)
                 }
             }
@@ -219,49 +223,269 @@ priv fn require_string_array_val(v: std.json.Value, position: u64) fails { Runti
     }
 }
 
-/// Classifies `v` for `min` / `max` / `sort`:
+/// Classifies a borrowed sequence `(base, indices, use_idx)` for `min` / `max` / `sort`:
 /// `0` = empty array, `1` = `array[number]`, `2` = `array[string]`, else fails `InvalidType`.
-priv fn classify_sortable_val(v: std.json.Value, position: u64) -> u8 fails { RuntimeError } {
-    match v {
-        .List { items } => {
-            let n: u64 = items.len()
-            if n == 0u64 {
-                return 0u8
-            }
-            let first = items.get(0u64)
-            if first is .Number { .. } {
-                for i in 1u64..n {
-                    if !(items.get(i) is .Number { .. }) {
-                        fail err_invalid_type("array[string]|array[number]", .Array, position)
-                    }
-                }
-                1u8
-            } else if first is .Str { .. } {
-                for i in 1u64..n {
-                    if !(items.get(i) is .Str { .. }) {
-                        fail err_invalid_type("array[string]|array[number]", .Array, position)
-                    }
-                }
-                2u8
-            } else {
+priv fn classify_sortable_seq(base: [std.json.Value], indices: [u64], use_idx: bool, position: u64) -> u8 fails { RuntimeError } {
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    if n == 0u64 {
+        return 0u8
+    }
+    let first_idx: u64 = if use_idx { indices[0] } else { 0u64 }
+    if base[first_idx] is .Number { .. } {
+        for i in 1u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            if !(base[bi] is .Number { .. }) {
                 fail err_invalid_type("array[string]|array[number]", .Array, position)
             }
-        },
-        _ => fail err_invalid_type("array[string]|array[number]", value_type(v), position),
+        }
+        1u8
+    } else if base[first_idx] is .Str { .. } {
+        for i in 1u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            if !(base[bi] is .Str { .. }) {
+                fail err_invalid_type("array[string]|array[number]", .Array, position)
+            }
+        }
+        2u8
+    } else {
+        fail err_invalid_type("array[string]|array[number]", .Array, position)
     }
 }
 
-/// Key + original index pair for stable sorting on numeric keys.
+/// Integer key + original position + base index for fast exact stable sorting.
+@derive(Copy)
+priv struct IntSortKey {
+    priv val: i64,
+    priv pos: u32,
+    priv base_idx: u32,
+}
+
+/// Floating-point key + original position + base index for stable sorting.
 @derive(Copy)
 priv struct NumSortKey {
     priv val: f64,
-    priv idx: u64,
+    priv pos: u32,
+    priv base_idx: u32,
 }
 
-/// Key + original index pair for stable sorting on string keys.
+/// String key + original position + base index for stable sorting.
 priv struct StrSortKey {
     priv val: str,
-    priv idx: u64,
+    priv pos: u32,
+    priv base_idx: u32,
+}
+
+/// Zero-closure stable sort for `IntSortKey`: insertion sort for runs of 16, followed by
+/// iterative bottom-up merge passes (O(N log N) worst-case, naturally stable on equal keys).
+priv fn sort_int_keys(mut keys: Vec<IntSortKey>) {
+    let n: u64 = keys.len()
+    if n <= 1u64 {
+        return
+    }
+    if n <= 24u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let cur: IntSortKey = keys[i]
+            let j: u64 = i
+            while j > 0u64 && keys[j - 1u64].val > cur.val {
+                keys[j] = keys[j - 1u64]
+                j -= 1u64
+            }
+            keys[j] = cur
+            i += 1u64
+        }
+        return
+    }
+    let run: u64 = 16u64
+    let rstart: u64 = 0u64
+    while rstart < n {
+        let rend: u64 = if rstart + run < n { rstart + run } else { n }
+        let i: u64 = rstart + 1u64
+        while i < rend {
+            let cur: IntSortKey = keys[i]
+            let j: u64 = i
+            while j > rstart && keys[j - 1u64].val > cur.val {
+                keys[j] = keys[j - 1u64]
+                j -= 1u64
+            }
+            keys[j] = cur
+            i += 1u64
+        }
+        rstart = rend
+    }
+    let scratch: Vec<IntSortKey> = Vec.with_capacity<IntSortKey>(n)
+    for k in 0u64..n {
+        scratch.push(keys[k])
+    }
+    let width: u64 = run
+    let src_is_keys: bool = true
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid: u64 = if left + width < n { left + width } else { n }
+            let right: u64 = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let i: u64 = left
+            let j: u64 = mid
+            let out_i: u64 = left
+            if src_is_keys {
+                while i < mid && j < right {
+                    if keys[i].val <= keys[j].val {
+                        scratch[out_i] = keys[i]
+                        i += 1u64
+                    } else {
+                        scratch[out_i] = keys[j]
+                        j += 1u64
+                    }
+                    out_i += 1u64
+                }
+                while i < mid {
+                    scratch[out_i] = keys[i]
+                    i += 1u64
+                    out_i += 1u64
+                }
+                while j < right {
+                    scratch[out_i] = keys[j]
+                    j += 1u64
+                    out_i += 1u64
+                }
+            } else {
+                while i < mid && j < right {
+                    if scratch[i].val <= scratch[j].val {
+                        keys[out_i] = scratch[i]
+                        i += 1u64
+                    } else {
+                        keys[out_i] = scratch[j]
+                        j += 1u64
+                    }
+                    out_i += 1u64
+                }
+                while i < mid {
+                    keys[out_i] = scratch[i]
+                    i += 1u64
+                    out_i += 1u64
+                }
+                while j < right {
+                    keys[out_i] = scratch[j]
+                    j += 1u64
+                    out_i += 1u64
+                }
+            }
+            left = right
+        }
+        src_is_keys = !src_is_keys
+        width = width * 2u64
+    }
+    if !src_is_keys {
+        for k in 0u64..n {
+            keys[k] = scratch[k]
+        }
+    }
+}
+
+/// Zero-closure stable sort for `NumSortKey` (bottom-up merge sort, O(N log N) worst-case).
+priv fn sort_num_keys(mut keys: Vec<NumSortKey>) {
+    let n: u64 = keys.len()
+    if n <= 1u64 {
+        return
+    }
+    if n <= 24u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let cur: NumSortKey = keys[i]
+            let j: u64 = i
+            while j > 0u64 && keys[j - 1u64].val > cur.val {
+                keys[j] = keys[j - 1u64]
+                j -= 1u64
+            }
+            keys[j] = cur
+            i += 1u64
+        }
+        return
+    }
+    let run: u64 = 16u64
+    let rstart: u64 = 0u64
+    while rstart < n {
+        let rend: u64 = if rstart + run < n { rstart + run } else { n }
+        let i: u64 = rstart + 1u64
+        while i < rend {
+            let cur: NumSortKey = keys[i]
+            let j: u64 = i
+            while j > rstart && keys[j - 1u64].val > cur.val {
+                keys[j] = keys[j - 1u64]
+                j -= 1u64
+            }
+            keys[j] = cur
+            i += 1u64
+        }
+        rstart = rend
+    }
+    let scratch: Vec<NumSortKey> = Vec.with_capacity<NumSortKey>(n)
+    for k in 0u64..n {
+        scratch.push(keys[k])
+    }
+    let width: u64 = run
+    let src_is_keys: bool = true
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid: u64 = if left + width < n { left + width } else { n }
+            let right: u64 = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let i: u64 = left
+            let j: u64 = mid
+            let out_i: u64 = left
+            if src_is_keys {
+                while i < mid && j < right {
+                    if keys[i].val <= keys[j].val {
+                        scratch[out_i] = keys[i]
+                        i += 1u64
+                    } else {
+                        scratch[out_i] = keys[j]
+                        j += 1u64
+                    }
+                    out_i += 1u64
+                }
+                while i < mid {
+                    scratch[out_i] = keys[i]
+                    i += 1u64
+                    out_i += 1u64
+                }
+                while j < right {
+                    scratch[out_i] = keys[j]
+                    j += 1u64
+                    out_i += 1u64
+                }
+            } else {
+                while i < mid && j < right {
+                    if scratch[i].val <= scratch[j].val {
+                        keys[out_i] = scratch[i]
+                        i += 1u64
+                    } else {
+                        keys[out_i] = scratch[j]
+                        j += 1u64
+                    }
+                    out_i += 1u64
+                }
+                while i < mid {
+                    keys[out_i] = scratch[i]
+                    i += 1u64
+                    out_i += 1u64
+                }
+                while j < right {
+                    keys[out_i] = scratch[j]
+                    j += 1u64
+                    out_i += 1u64
+                }
+            }
+            left = right
+        }
+        src_is_keys = !src_is_keys
+        width = width * 2u64
+    }
+    if !src_is_keys {
+        for k in 0u64..n {
+            keys[k] = scratch[k]
+        }
+    }
 }
 
 /// Reverses a UTF-8 string by Unicode scalar values, with a byte-level fast path for pure ASCII.
@@ -338,6 +562,128 @@ priv fn parse_strict_json_number(s: str) -> Option<std.json.Value> {
 }
 
 // ---------------------------------------------------------------------------
+// Direct unboxed boolean built-ins for filter predicates (`eval_truthy`)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn check_contains_bool(haystack: std.json.Value, needle: std.json.Value) -> bool fails { RuntimeError } {
+    match haystack {
+        .List { items } => {
+            let vs: [std.json.Value] = items.view_of()
+            let n: u64 = vs.len()
+            // Fast path: string needle in array (avoids `json_equal` recursion)
+            match needle {
+                .Str { value: ns } => {
+                    for i in 0u64..n {
+                        match vs[i] {
+                            .Str { value: s } => if s == ns { return true },
+                            _ => (),
+                        }
+                    }
+                    return false
+                },
+                _ => (),
+            }
+            for i in 0u64..n {
+                if json_equal(vs[i], needle) {
+                    return true
+                }
+            }
+            false
+        },
+        .Str { value: subj } => match needle {
+            .Str { value: sub } => subj.contains(sub),
+            _ => false,
+        },
+        _ => fail err_invalid_type("string|array", value_type(haystack), 0u64),
+    }
+}
+
+@inline
+priv fn check_starts_or_ends_bool(subject: std.json.Value, aff: std.json.Value, is_starts: bool) -> bool fails { RuntimeError } {
+    let s: view str = match subject {
+        .Str { value } => value,
+        _ => fail err_invalid_type("string", value_type(subject), 0u64),
+    }
+    let p: view str = match aff {
+        .Str { value } => value,
+        _ => fail err_invalid_type("string", value_type(aff), 1u64),
+    }
+    if is_starts { s.starts_with(p) } else { s.ends_with(p) }
+}
+
+/// Evaluates `starts_with`, `ends_with`, or `contains` directly to `bool` inside `eval_truthy`.
+priv fn eval_truthy_bool_builtin(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    offset: u64,
+    fn_id: u32,
+    args_start: u64,
+    args_len: u64,
+    cur: std.json.Value,
+    depth: u64,
+) -> bool needs { CustomFunctions } fails { EvalErr } {
+    if args_len != 2u64 {
+        let err: RuntimeError = if args_len < 2u64 {
+            .NotEnoughArguments { expected: 2u64, actual: args_len }
+        } else {
+            .TooManyArguments { expected: 2u64, actual: args_len }
+        }
+        fail ctx_fail_runtime(mut ctx, source, offset, move err)
+    }
+    let a0: NodeId = ast.child_ids[args_start]
+    let a1: NodeId = ast.child_ids[args_start + 1u64]
+    if fn_id == FN_CONTAINS && (ast.nodes[a1.index.to_u64()] is .Expref { .. }) {
+        let h: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a0, "string|array", 0u64, cur, depth)?
+        if !(h is .List { .. } | .Str { .. }) {
+            fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("string|array", value_type(h), 0u64))
+        }
+        return false
+    }
+    let v0_view: bool = is_view_node(meta, a0)
+    let v1_view: bool = is_view_node(meta, a1)
+    if v0_view && v1_view {
+        let p0: Option<view std.json.Value> = eval_view_path(ast, a0, cur)
+        let p1: Option<view std.json.Value> = eval_view_path(ast, a1, cur)
+        return try {
+            if fn_id == FN_CONTAINS {
+                match (p0, p1) {
+                    (.Some(x), .Some(y)) => check_contains_bool(x, y)?,
+                    (.Some(x), .None) => check_contains_bool(x, .Null)?,
+                    (.None, .Some(y)) => check_contains_bool(.Null, y)?,
+                    (.None, .None) => check_contains_bool(.Null, .Null)?,
+                }
+            } else {
+                let is_s: bool = fn_id == FN_STARTS_WITH
+                match (p0, p1) {
+                    (.Some(x), .Some(y)) => check_starts_or_ends_bool(x, y, is_s)?,
+                    (.Some(x), .None) => check_starts_or_ends_bool(x, .Null, is_s)?,
+                    (.None, .Some(y)) => check_starts_or_ends_bool(.Null, y, is_s)?,
+                    (.None, .None) => check_starts_or_ends_bool(.Null, .Null, is_s)?,
+                }
+            }
+        } catch {
+            e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
+        }
+    }
+    let exp0: str = if fn_id == FN_CONTAINS { "string|array" } else { "string" }
+    let exp1: str = if fn_id == FN_CONTAINS { "any" } else { "string" }
+    let x: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a0, exp0, 0u64, cur, depth)?
+    let y: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a1, exp1, 1u64, cur, depth)?
+    try {
+        if fn_id == FN_CONTAINS {
+            check_contains_bool(x, y)?
+        } else {
+            check_starts_or_ends_bool(x, y, fn_id == FN_STARTS_WITH)?
+        }
+    } catch {
+        e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pure JSON value kernels (operate on borrowed `std.json.Value` with 0 copy)
 // ---------------------------------------------------------------------------
 
@@ -354,31 +700,63 @@ priv fn kernel_abs(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
     }
 }
 
-priv fn kernel_avg(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
-    require_number_array_val(v, 0u64)?
-    match v {
-        .List { items } => {
-            let n: u64 = items.len()
-            if n == 0u64 {
-                return .Null
-            }
-            let sum: f64 = 0.0
-            for i in 0u64..n {
-                match items.get(i) {
-                    .Number { value } => match number_to_f64(value.text) {
+priv fn kernel_avg_seq(base: [std.json.Value], indices: [u64], use_idx: bool) -> std.json.Value fails { RuntimeError } {
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    if n == 0u64 {
+        return .Null
+    }
+    let all_int: bool = true
+    let int_acc: i64 = 0i64
+    let limit: i64 = 4_000_000_000_000_000i64
+    let neg_limit: i64 = -4_000_000_000_000_000i64
+    let sum: f64 = 0.0
+    for i in 0u64..n {
+        let bi: u64 = if use_idx { indices[i] } else { i }
+        match base[bi] {
+            .Number { value } => {
+                if all_int {
+                    match parse_fast_i64(value.text) {
+                        .Some(iv) => {
+                            if iv > limit || iv < neg_limit || int_acc > limit || int_acc < neg_limit {
+                                all_int = false
+                                sum = int_acc.to_f64() + iv.to_f64()
+                            } else {
+                                int_acc += iv
+                            }
+                        },
+                        .None => {
+                            all_int = false
+                            match number_to_f64(value.text) {
+                                .Some(fv) => sum = int_acc.to_f64() + fv,
+                                .None => fail .InvalidValue { message: "number is not a finite f64" },
+                            }
+                        },
+                    }
+                } else {
+                    match number_to_f64(value.text) {
                         .Some(fv) => sum += fv,
                         .None => fail .InvalidValue { message: "number is not a finite f64" },
-                    },
-                    _ => (),
+                    }
                 }
-            }
-            let avg_val: f64 = sum / n.to_f64()
-            if !std.f64.is_finite(avg_val) {
-                fail .InvalidValue { message: "average overflowed finite f64" }
-            }
-            value_from_f64_clean(avg_val)
+            },
+            _ => fail err_invalid_type("array[number]", .Array, 0u64),
+        }
+    }
+    let total_f: f64 = if all_int { int_acc.to_f64() } else { sum }
+    let avg_val: f64 = total_f / n.to_f64()
+    if !std.f64.is_finite(avg_val) {
+        fail .InvalidValue { message: "average overflowed finite f64" }
+    }
+    value_from_f64_clean(avg_val)
+}
+
+priv fn kernel_avg(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match v {
+        .List { items } => {
+            let empty: [u64] = []
+            kernel_avg_seq(items.view_of(), empty, false)?
         },
-        _ => .Null,
+        _ => fail err_invalid_type("array[number]", value_type(v), 0u64),
     }
 }
 
@@ -403,80 +781,121 @@ priv fn kernel_floor(v: std.json.Value) -> std.json.Value fails { RuntimeError }
 }
 
 priv fn kernel_contains(haystack: std.json.Value, needle: std.json.Value) -> std.json.Value fails { RuntimeError } {
-    match haystack {
-        .List { items } => {
-            for i in 0u64..items.len() {
-                if json_equal(items.get(i), needle) {
-                    return .Bool { value: true }
-                }
-            }
-            .Bool { value: false }
-        },
-        .Str { value: subj } => match needle {
-            .Str { value: sub } => .Bool { value: subj.contains(sub) },
-            _ => .Bool { value: false },
-        },
-        _ => fail err_invalid_type("string|array", value_type(haystack), 0u64),
-    }
+    .Bool { value: check_contains_bool(haystack, needle)? }
 }
 
 priv fn kernel_starts_with(subject: std.json.Value, prefix: std.json.Value) -> std.json.Value fails { RuntimeError } {
-    let s: view str = match subject {
-        .Str { value } => value,
-        _ => fail err_invalid_type("string", value_type(subject), 0u64),
-    }
-    let p: view str = match prefix {
-        .Str { value } => value,
-        _ => fail err_invalid_type("string", value_type(prefix), 1u64),
-    }
-    .Bool { value: s.starts_with(p) }
+    .Bool { value: check_starts_or_ends_bool(subject, prefix, true)? }
 }
 
 priv fn kernel_ends_with(subject: std.json.Value, suffix: std.json.Value) -> std.json.Value fails { RuntimeError } {
-    let s: view str = match subject {
-        .Str { value } => value,
-        _ => fail err_invalid_type("string", value_type(subject), 0u64),
-    }
-    let p: view str = match suffix {
-        .Str { value } => value,
-        _ => fail err_invalid_type("string", value_type(suffix), 1u64),
-    }
-    .Bool { value: s.ends_with(p) }
+    .Bool { value: check_starts_or_ends_bool(subject, suffix, false)? }
 }
 
-priv fn kernel_join(glue_val: std.json.Value, list_val: std.json.Value) -> std.json.Value fails { RuntimeError } {
+priv fn kernel_join_seq(glue_val: std.json.Value, base: [std.json.Value], indices: [u64], use_idx: bool) -> std.json.Value fails { RuntimeError } {
     let glue: view str = match glue_val {
         .Str { value } => value,
         _ => fail err_invalid_type("string", value_type(glue_val), 0u64),
     }
-    require_string_array_val(list_val, 1u64)?
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    if n == 0u64 {
+        return .Str { value: "" }
+    }
+    let total: u64 = glue.len() * (n - 1u64)
+    for i in 0u64..n {
+        let bi: u64 = if use_idx { indices[i] } else { i }
+        match base[bi] {
+            .Str { value } => total += value.len(),
+            _ => fail err_invalid_type("array[string]", .Array, 1u64),
+        }
+    }
+    let out: str = std.text.with_capacity(total)
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push(glue)
+        }
+        let bi: u64 = if use_idx { indices[i] } else { i }
+        match base[bi] {
+            .Str { value } => out.push(value),
+            _ => (),
+        }
+    }
+    .Str { value: move out }
+}
+
+priv fn kernel_join(glue_val: std.json.Value, list_val: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    if !(glue_val is .Str { .. }) {
+        fail err_invalid_type("string", value_type(glue_val), 0u64)
+    }
     match list_val {
         .List { items } => {
-            let n: u64 = items.len()
-            if n == 0u64 {
-                return .Str { value: "" }
-            }
-            let total: u64 = glue.len() * (n - 1u64)
+            let empty: [u64] = []
+            kernel_join_seq(glue_val, items.view_of(), empty, false)?
+        },
+        _ => fail err_invalid_type("array[string]", value_type(list_val), 1u64),
+    }
+}
+
+/// Fused `| [*].view_field | join(glue, @)` over borrowed `(base, indices, use_idx)` — ZERO
+/// intermediate string list allocation!
+priv fn kernel_join_seq_proj(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    offset: u64,
+    glue_node: NodeId,
+    proj_node: NodeId,
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+) -> std.json.Value fails { EvalErr } {
+    let glue_opt: Option<view std.json.Value> = eval_view_path(ast, glue_node, .Null)
+    let glue: view str = match glue_opt {
+        .Some(.Str { value }) => value,
+        .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("string", value_type(other), 0u64)),
+        .None => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("string", .Null, 0u64)),
+    }
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    if n == 0u64 {
+        return .Str { value: "" }
+    }
+    let out: str = std.text.with_capacity(n * (glue.len() + 8u64))
+    let first: bool = true
+    match ast.nodes[proj_node.index.to_u64()] {
+        .Field { name, .. } => {
             for i in 0u64..n {
-                match items.get(i) {
-                    .Str { value } => total += value.len(),
-                    _ => (),
+                let bi: u64 = if use_idx { indices[i] } else { i }
+                match obj_get_view(base[bi], name) {
+                    .Some(.Null) | .None => (),
+                    .Some(.Str { value }) => {
+                        if !first {
+                            out.push(glue)
+                        }
+                        first = false
+                        out.push(value)
+                    },
+                    .Some(_) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array[string]", .Array, 1u64)),
                 }
             }
-            let out: str = std.text.with_capacity(total)
-            for i in 0u64..n {
-                if i > 0u64 {
+            return .Str { value: move out }
+        },
+        _ => (),
+    }
+    for i in 0u64..n {
+        let bi: u64 = if use_idx { indices[i] } else { i }
+        match eval_view_path(ast, proj_node, base[bi]) {
+            .Some(.Null) | .None => (),
+            .Some(.Str { value }) => {
+                if !first {
                     out.push(glue)
                 }
-                match items.get(i) {
-                    .Str { value } => out.push(value),
-                    _ => (),
-                }
-            }
-            .Str { value: move out }
-        },
-        _ => .Str { value: "" },
+                first = false
+                out.push(value)
+            },
+            .Some(_) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array[string]", .Array, 1u64)),
+        }
     }
+    .Str { value: move out }
 }
 
 priv fn kernel_keys(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
@@ -485,8 +904,9 @@ priv fn kernel_keys(v: std.json.Value) -> std.json.Value fails { RuntimeError } 
             let indices: Vec<u64> = unique_object_indices(keys, values)
             let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
             out.reserve(indices.len())
+            let ks: [str] = keys.view_of()
             for i in 0u64..indices.len() {
-                out.push(.Str { value: keys.get(indices[i]).clone() })
+                out.push(.Str { value: ks[indices[i]].clone() })
             }
             .List { items: move out }
         },
@@ -500,8 +920,9 @@ priv fn kernel_values(v: std.json.Value) -> std.json.Value fails { RuntimeError 
             let indices: Vec<u64> = unique_object_indices(keys, values)
             let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
             out.reserve(indices.len())
+            let vs: [std.json.Value] = values.view_of()
             for i in 0u64..indices.len() {
-                out.push(values.get(indices[i]).clone())
+                out.push(vs[indices[i]].clone())
             }
             .List { items: move out }
         },
@@ -518,52 +939,70 @@ priv fn kernel_length(v: std.json.Value) -> std.json.Value fails { RuntimeError 
     }
 }
 
-priv fn kernel_min_or_max(v: std.json.Value, is_max: bool) -> std.json.Value fails { RuntimeError } {
-    let kind: u8 = classify_sortable_val(v, 0u64)?
+/// Finds the winning `base` index for `min` / `max` over borrowed `(base, indices, use_idx)`.
+priv fn find_min_or_max_index(
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+    is_max: bool,
+) -> Option<u64> fails { RuntimeError } {
+    let kind: u8 = classify_sortable_seq(base, indices, use_idx, 0u64)?
     if kind == 0u8 {
-        return .Null
+        return .None
     }
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    let best_bi: u64 = if use_idx { indices[0] } else { 0u64 }
+    if kind == 1u8 {
+        for i in 1u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            let ord: Ordering = match (base[bi], base[best_bi]) {
+                (.Number { value: a }, .Number { value: b }) => number_cmp(a.text, b.text),
+                _ => Ordering.Equal,
+            }
+            if (is_max && (ord is Ordering.Greater)) || (!is_max && (ord is Ordering.Less)) {
+                best_bi = bi
+            }
+        }
+    } else {
+        for i in 1u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            let ord: Ordering = match (base[bi], base[best_bi]) {
+                (.Str { value: a }, .Str { value: b }) => std.text.cmp(a, b),
+                _ => Ordering.Equal,
+            }
+            if (is_max && (ord is Ordering.Greater)) || (!is_max && (ord is Ordering.Less)) {
+                best_bi = bi
+            }
+        }
+    }
+    .Some(best_bi)
+}
+
+priv fn kernel_min_or_max(v: std.json.Value, is_max: bool) -> std.json.Value fails { RuntimeError } {
     match v {
         .List { items } => {
-            let best_idx: u64 = 0u64
-            let n: u64 = items.len()
-            if kind == 1u8 {
-                for i in 1u64..n {
-                    let ord: Ordering = match (items.get(i), items.get(best_idx)) {
-                        (.Number { value: a }, .Number { value: b }) => number_cmp(a.text, b.text),
-                        _ => Ordering.Equal,
-                    }
-                    if (is_max && (ord is Ordering.Greater)) || (!is_max && (ord is Ordering.Less)) {
-                        best_idx = i
-                    }
-                }
-            } else {
-                for i in 1u64..n {
-                    let ord: Ordering = match (items.get(i), items.get(best_idx)) {
-                        (.Str { value: a }, .Str { value: b }) => std.text.cmp(a, b),
-                        _ => Ordering.Equal,
-                    }
-                    if (is_max && (ord is Ordering.Greater)) || (!is_max && (ord is Ordering.Less)) {
-                        best_idx = i
-                    }
-                }
+            let vs: [std.json.Value] = items.view_of()
+            let empty: [u64] = []
+            match find_min_or_max_index(vs, empty, false, is_max)? {
+                .Some(bi) => vs[bi].clone(),
+                .None => .Null,
             }
-            items.get(best_idx).clone()
         },
-        _ => .Null,
+        _ => fail err_invalid_type("array[string]|array[number]", value_type(v), 0u64),
     }
 }
 
 priv fn kernel_reverse(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
     match v {
         .List { items } => {
-            let n: u64 = items.len()
+            let vs: [std.json.Value] = items.view_of()
+            let n: u64 = vs.len()
             let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
             out.reserve(n)
             let i: u64 = n
             while i > 0u64 {
                 i -= 1u64
-                out.push(items.get(i).clone())
+                out.push(vs[i].clone())
             }
             .List { items: move out }
         },
@@ -572,108 +1011,858 @@ priv fn kernel_reverse(v: std.json.Value) -> std.json.Value fails { RuntimeError
     }
 }
 
-priv fn kernel_sort(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
-    let kind: u8 = classify_sortable_val(v, 0u64)?
+/// Returns sorted `base` indices for `sort` over borrowed `(base, indices, use_idx)` without cloning elements.
+priv fn sort_seq_indices(
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+) -> Vec<u64> fails { RuntimeError } {
+    let kind: u8 = classify_sortable_seq(base, indices, use_idx, 0u64)?
     if kind == 0u8 {
-        return .List { items: std.buf.new<std.json.Value>() }
+        return Vec.new<u64>()
     }
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    if kind == 1u8 {
+        let ikeys: Vec<IntSortKey> = Vec.with_capacity<IntSortKey>(n)
+        let all_int: bool = for i in 0u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            match base[bi] {
+                .Number { value } => match parse_fast_i64(value.text) {
+                    .Some(iv) => ikeys.push(IntSortKey { val: iv, pos: i.to_u32(), base_idx: bi.to_u32() }),
+                    .None => break false,
+                },
+                _ => break false,
+            }
+        } else {
+            true
+        }
+        if all_int {
+            sort_int_keys(mut ikeys)
+            for i in 0u64..n {
+                out.push(ikeys[i].base_idx.to_u64())
+            }
+            return out
+        }
+        let fkeys: Vec<NumSortKey> = Vec.with_capacity<NumSortKey>(n)
+        for i in 0u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            let fv: f64 = match base[bi] {
+                .Number { value } => number_to_f64(value.text) ?? 0.0,
+                _ => 0.0,
+            }
+            fkeys.push(NumSortKey { val: fv, pos: i.to_u32(), base_idx: bi.to_u32() })
+        }
+        sort_num_keys(mut fkeys)
+        for i in 0u64..n {
+            out.push(fkeys[i].base_idx.to_u64())
+        }
+    } else {
+        let skeys: Vec<StrSortKey> = Vec.with_capacity<StrSortKey>(n)
+        for i in 0u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            let sv: str = match base[bi] {
+                .Str { value } => value.clone(),
+                _ => "",
+            }
+            skeys.push(StrSortKey { val: move sv, pos: i.to_u32(), base_idx: bi.to_u32() })
+        }
+        skeys.sort_by { (a: StrSortKey, b: StrSortKey) -> Ordering =>
+            match std.text.cmp(a.val, b.val) {
+                Ordering.Equal => if a.pos < b.pos { Ordering.Less } else if a.pos > b.pos { Ordering.Greater } else { Ordering.Equal },
+                ord => ord,
+            }
+        }
+        for i in 0u64..n {
+            out.push(skeys[i].base_idx.to_u64())
+        }
+    }
+    out
+}
+
+priv fn kernel_sort(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
     match v {
         .List { items } => {
-            let n: u64 = items.len()
+            let vs: [std.json.Value] = items.view_of()
+            let empty: [u64] = []
+            let sorted: Vec<u64> = sort_seq_indices(vs, empty, false)?
             let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-            out.reserve(n)
-            if kind == 1u8 {
-                let keys: Vec<NumSortKey> = Vec.with_capacity<NumSortKey>(n)
-                for i in 0u64..n {
-                    let fv: f64 = match items.get(i) {
-                        .Number { value } => number_to_f64(value.text) ?? 0.0,
-                        _ => 0.0,
-                    }
-                    keys.push(NumSortKey { val: fv, idx: i })
-                }
-                keys.sort_by { (a: NumSortKey, b: NumSortKey) -> Ordering =>
-                    if a.val < b.val { Ordering.Less }
-                    else if a.val > b.val { Ordering.Greater }
-                    else if a.idx < b.idx { Ordering.Less }
-                    else if a.idx > b.idx { Ordering.Greater }
-                    else { Ordering.Equal }
-                }
-                for i in 0u64..n {
-                    out.push(items.get(keys[i].idx).clone())
-                }
-            } else {
-                let keys: Vec<StrSortKey> = Vec.with_capacity<StrSortKey>(n)
-                for i in 0u64..n {
-                    let sv: str = match items.get(i) {
-                        .Str { value } => value.clone(),
-                        _ => "",
-                    }
-                    keys.push(StrSortKey { val: move sv, idx: i })
-                }
-                keys.sort_by { (a: StrSortKey, b: StrSortKey) -> Ordering =>
-                    match std.text.cmp(a.val, b.val) {
-                        Ordering.Equal => if a.idx < b.idx { Ordering.Less } else if a.idx > b.idx { Ordering.Greater } else { Ordering.Equal },
-                        ord => ord,
-                    }
-                }
-                for i in 0u64..n {
-                    out.push(items.get(keys[i].idx).clone())
-                }
+            out.reserve(sorted.len())
+            for i in 0u64..sorted.len() {
+                out.push(vs[sorted[i]].clone())
             }
             .List { items: move out }
         },
-        _ => .List { items: std.buf.new<std.json.Value>() },
+        _ => fail err_invalid_type("array[string]|array[number]", value_type(v), 0u64),
     }
 }
 
-priv fn kernel_sum(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
-    require_number_array_val(v, 0u64)?
-    match v {
-        .List { items } => {
-            let n: u64 = items.len()
-            if n == 0u64 {
-                return std.json.Value.from_i64(0i64)
-            }
-            let all_int: bool = true
-            let int_acc: i64 = 0i64
-            let limit: i64 = 4_000_000_000_000_000_000i64
-            for i in 0u64..n {
-                match items.get(i) {
-                    .Number { value } => match parse_fast_i64(value.text) {
+priv fn kernel_sum_seq(base: [std.json.Value], indices: [u64], use_idx: bool) -> std.json.Value fails { RuntimeError } {
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    if n == 0u64 {
+        return std.json.Value.from_i64(0i64)
+    }
+    let all_int: bool = true
+    let int_acc: i64 = 0i64
+    let limit: i64 = 4_000_000_000_000_000_000i64
+    let f_acc: f64 = 0.0
+    for i in 0u64..n {
+        let bi: u64 = if use_idx { indices[i] } else { i }
+        match base[bi] {
+            .Number { value } => {
+                if all_int {
+                    match parse_fast_i64(value.text) {
                         .Some(iv) => {
                             if iv > limit || iv < (0i64 - limit) || int_acc > limit || int_acc < (0i64 - limit) {
                                 all_int = false
-                                break
+                                f_acc = int_acc.to_f64() + iv.to_f64()
+                            } else {
+                                int_acc += iv
                             }
-                            int_acc += iv
                         },
                         .None => {
                             all_int = false
-                            break
+                            match number_to_f64(value.text) {
+                                .Some(fv) => f_acc = int_acc.to_f64() + fv,
+                                .None => fail .InvalidValue { message: "number is not a finite f64" },
+                            }
                         },
-                    },
-                    _ => (),
-                }
-            }
-            if all_int {
-                return std.json.Value.from_i64(int_acc)
-            }
-            let sum: f64 = 0.0
-            for i in 0u64..n {
-                match items.get(i) {
-                    .Number { value } => match number_to_f64(value.text) {
-                        .Some(fv) => sum += fv,
+                    }
+                } else {
+                    match number_to_f64(value.text) {
+                        .Some(fv) => f_acc += fv,
                         .None => fail .InvalidValue { message: "number is not a finite f64" },
+                    }
+                }
+            },
+            _ => fail err_invalid_type("array[number]", .Array, 0u64),
+        }
+    }
+    if all_int {
+        return std.json.Value.from_i64(int_acc)
+    }
+    if !std.f64.is_finite(f_acc) {
+        fail .InvalidValue { message: "sum overflowed finite f64" }
+    }
+    value_from_f64_clean(f_acc)
+}
+
+priv fn kernel_sum(v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match v {
+        .List { items } => {
+            let empty: [u64] = []
+            kernel_sum_seq(items.view_of(), empty, false)?
+        },
+        _ => fail err_invalid_type("array[number]", value_type(v), 0u64),
+    }
+}
+
+/// Classifies a view-path node as 1-field (`1`), 2-field (`2`), or general (`0`) so hot loops
+/// avoid calling `eval_view_path` + 19-arm AST match on every array element.
+@inline
+priv fn classify_view_path2(ast: Ast, node_id: NodeId) -> (u8, u32, u32) {
+    let idx: u64 = node_id.index.to_u64()
+    match ast.nodes[idx] {
+        .Field { .. } => (1u8, node_id.index, 0u32),
+        .Subexpr { lhs, rhs, .. } => match (ast.nodes[lhs.index.to_u64()], ast.nodes[rhs.index.to_u64()]) {
+            (.Field { .. }, .Field { .. }) => (2u8, lhs.index, rhs.index),
+            _ => (0u8, 0u32, 0u32),
+        },
+        _ => (0u8, 0u32, 0u32),
+    }
+}
+
+/// Evaluates a classified view path (`kind`: 1 = single field, 2 = `f1.f2`, 0 = general `eval_view_path`).
+@inline
+priv fn eval_classified_view(
+    ast: Ast,
+    kind: u8,
+    f1: u32,
+    f2: u32,
+    fallback: NodeId,
+    cur: std.json.Value,
+) -> Option<view std.json.Value> from { ast, cur } {
+    if kind == 1u8 {
+        match ast.nodes[f1.to_u64()] {
+            .Field { name, .. } => obj_get_view(cur, name),
+            _ => .None,
+        }
+    } else if kind == 2u8 {
+        match ast.nodes[f1.to_u64()] {
+            .Field { name: n1, .. } => match obj_get_view(cur, n1) {
+                .Some(mid) => match ast.nodes[f2.to_u64()] {
+                    .Field { name: n2, .. } => obj_get_view(mid, n2),
+                    _ => .None,
+                },
+                .None => .None,
+            },
+            _ => .None,
+        }
+    } else {
+        eval_view_path(ast, fallback, cur)
+    }
+}
+
+/// Descriptor for a single entry in a sibling-aggregate-fused `MultiHash`.
+/// Kind: 0 = not fused, 1 = `length(arr)`, 2 = `sum(arr[*].f1[.f2])`, 3 = `avg(arr[*].f1[.f2])`,
+/// 4 = `sum(arr[?pred].f1[.f2])`, 5 = `avg(arr[?pred].f1[.f2])`.
+@derive(Copy)
+priv struct AggEntry {
+    priv kind: u8,
+    priv fn_offset: u64,
+    priv pred_node: u32,
+    priv f1_node: u32,
+    priv f2_node: u32, // 0xffff_ffff if 1-field path
+}
+
+priv const AGG_NO_F2: u32 = 0xffff_ffffu32
+
+/// Recognizes whether `val_id` is a pure `sum` / `avg` / `length` over root `.Field` `arr_name`.
+priv fn classify_agg_entry(ast: Ast, meta: AstMeta, val_id: NodeId, arr_name: str) -> AggEntry {
+    let empty: AggEntry = AggEntry { kind: 0u8, fn_offset: 0u64, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 }
+    let vidx: u64 = val_id.index.to_u64()
+    match ast.nodes[vidx] {
+        .Function { offset, args_start, args_len, .. } => {
+            if args_len != 1u32 {
+                return empty
+            }
+            let fn_id: u32 = node_fn_id(meta, vidx)
+            let a0: NodeId = ast.child_ids[args_start.to_u64()]
+            if fn_id == FN_LENGTH {
+                match ast.nodes[a0.index.to_u64()] {
+                    .Field { name: fname, .. } => {
+                        if fname == arr_name {
+                            return AggEntry { kind: 1u8, fn_offset: offset, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 }
+                        }
                     },
                     _ => (),
                 }
+                return empty
             }
-            if !std.f64.is_finite(sum) {
-                fail .InvalidValue { message: "sum overflowed finite f64" }
+            if fn_id != FN_SUM && fn_id != FN_AVG {
+                return empty
             }
-            value_from_f64_clean(sum)
+            if !is_pure_node(meta, a0) {
+                return empty
+            }
+            match ast.nodes[a0.index.to_u64()] {
+                .Projection { lhs, rhs, .. } => {
+                    let same_arr: bool = match ast.nodes[lhs.index.to_u64()] {
+                        .Field { name: fname, .. } => fname == arr_name,
+                        _ => false,
+                    }
+                    if !same_arr {
+                        return empty
+                    }
+                    let (has_pred, pred_n, target_n) = match ast.nodes[rhs.index.to_u64()] {
+                        .Condition { predicate, then_node, .. } => {
+                            if (meta.node_meta[predicate.index.to_u64()] & NF_FIELD) == 0u32 {
+                                return empty
+                            }
+                            (true, predicate.index, then_node)
+                        },
+                        _ => (false, 0u32, rhs),
+                    }
+                    let (vkind, vf1, vf2) = classify_view_path2(ast, target_n)
+                    if vkind == 0u8 {
+                        return empty
+                    }
+                    let f2_out: u32 = if vkind == 2u8 { vf2 } else { AGG_NO_F2 }
+                    let kind: u8 = if has_pred {
+                        if fn_id == FN_SUM { 4u8 } else { 5u8 }
+                    } else {
+                        if fn_id == FN_SUM { 2u8 } else { 3u8 }
+                    }
+                    AggEntry { kind, fn_offset: offset, pred_node: pred_n, f1_node: vf1, f2_node: f2_out }
+                },
+                _ => empty,
+            }
         },
-        _ => std.json.Value.from_i64(0i64),
+        _ => empty,
+    }
+}
+
+/// Fuses sibling `sum` / `avg` / `length` aggregations (`2..=4` active numeric aggs) over the
+/// same root array inside a unique-key `MultiHash` using template-key O(1) slot extraction,
+/// scalar accumulators, shared predicates, and bit-exact integer-first accumulation for both
+/// `sum` and `avg`. Falls back seamlessly on heterogeneous or duplicate-key objects.
+priv fn try_eval_multihash_fused_aggs(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    start: u64,
+    cnt: u64,
+    cur: std.json.Value,
+    _depth: u64,
+) -> Option<std.json.Value> fails { EvalErr } {
+    let first_val: NodeId = ast.kvps[start].value
+    let arr_field_node: Option<u32> = match ast.nodes[first_val.index.to_u64()] {
+        .Function { args_start, args_len, .. } => {
+            let fn_id: u32 = node_fn_id(meta, first_val.index.to_u64())
+            if args_len == 1u32 && (fn_id == FN_SUM || fn_id == FN_AVG) {
+                let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                match ast.nodes[a0.index.to_u64()] {
+                    .Projection { lhs, .. } => if (meta.node_meta[lhs.index.to_u64()] & NF_FIELD) != 0u32 { .Some(lhs.index) } else { .None },
+                    _ => .None,
+                }
+            } else if args_len == 1u32 && fn_id == FN_LENGTH {
+                let a0: NodeId = ast.child_ids[args_start.to_u64()]
+                if (meta.node_meta[a0.index.to_u64()] & NF_FIELD) != 0u32 { .Some(a0.index) } else { .None }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    let .Some(arr_nid) = arr_field_node else {
+        return .None
+    }
+    let arr_name: view str = match ast.nodes[arr_nid.to_u64()] { .Field { name: n, .. } => n, _ => return .None }
+    let entries: [AggEntry; 8] = [
+        AggEntry { kind: 0u8, fn_offset: 0u64, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 },
+        AggEntry { kind: 0u8, fn_offset: 0u64, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 },
+        AggEntry { kind: 0u8, fn_offset: 0u64, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 },
+        AggEntry { kind: 0u8, fn_offset: 0u64, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 },
+        AggEntry { kind: 0u8, fn_offset: 0u64, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 },
+        AggEntry { kind: 0u8, fn_offset: 0u64, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 },
+        AggEntry { kind: 0u8, fn_offset: 0u64, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 },
+        AggEntry { kind: 0u8, fn_offset: 0u64, pred_node: 0u32, f1_node: 0u32, f2_node: AGG_NO_F2 },
+    ]
+    let active_map: [u64; 4] = [0u64; 4]
+    let agg_count: u64 = 0u64
+    for m in 0u64..cnt {
+        let e: AggEntry = classify_agg_entry(ast, meta, ast.kvps[start + m].value, arr_name)
+        if e.kind == 0u8 {
+            return .None
+        }
+        if e.kind >= 2u8 {
+            if agg_count >= 4u64 {
+                return .None
+            }
+            active_map[agg_count] = m
+            agg_count += 1u64
+        }
+        entries[m] = e
+    }
+    if agg_count < 2u64 {
+        return .None
+    }
+    let .Some(.List { items }) = obj_get_view(cur, arr_name) else {
+        return .None
+    }
+    let n: u64 = items.len()
+    if n == 0u64 {
+        let out_keys: buf<str> = std.buf.new<str>()
+        let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        out_keys.reserve(cnt)
+        out_vals.reserve(cnt)
+        for m in 0u64..cnt {
+            out_keys.push(ast.kvps[start + m].key.clone())
+            let ek: u8 = entries[m].kind
+            if ek == 1u8 || ek == 2u8 || ek == 4u8 {
+                out_vals.push(std.json.Value.from_i64(0i64))
+            } else {
+                out_vals.push(.Null)
+            }
+        }
+        return .Some(.Object { keys: move out_keys, values: move out_vals })
+    }
+
+    // Establish duplicate-free key layout template from element 0
+    let .Object { keys: tmpl_keys, values: tmpl_vals } = items.get(0u64) else {
+        return .None
+    }
+    let tkl: u64 = tmpl_keys.len()
+    let tvl: u64 = tmpl_vals.len()
+    let tmpl_len: u64 = if tkl < tvl { tkl } else { tvl }
+    if tmpl_len == 0u64 || !keys_are_unique(tmpl_keys, tmpl_len) {
+        return .None
+    }
+
+    // Hoist field names and template slots for the 2..=4 active aggregates
+    let e0: AggEntry = entries[active_map[0]]
+    let e1: AggEntry = entries[active_map[1]]
+    let has2: bool = agg_count > 2u64
+    let has3: bool = agg_count > 3u64
+    let e2: AggEntry = if has2 { entries[active_map[2]] } else { e0 }
+    let e3: AggEntry = if has3 { entries[active_map[3]] } else { e0 }
+
+    let hp0: bool = e0.kind >= 4u8
+    let hp1: bool = e1.kind >= 4u8
+    let hp2: bool = has2 && e2.kind >= 4u8
+    let hp3: bool = has3 && e3.kind >= 4u8
+
+    let pn0: view str = if hp0 { match ast.nodes[e0.pred_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+    let pn1: view str = if hp1 { match ast.nodes[e1.pred_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+    let pn2: view str = if hp2 { match ast.nodes[e2.pred_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+    let pn3: view str = if hp3 { match ast.nodes[e3.pred_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+
+    let fn0: view str = match ast.nodes[e0.f1_node.to_u64()] { .Field { name: s, .. } => s, _ => "" }
+    let fn1: view str = match ast.nodes[e1.f1_node.to_u64()] { .Field { name: s, .. } => s, _ => "" }
+    let fn2: view str = if has2 { match ast.nodes[e2.f1_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+    let fn3: view str = if has3 { match ast.nodes[e3.f1_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+
+    let hf2_0: bool = e0.f2_node != AGG_NO_F2
+    let hf2_1: bool = e1.f2_node != AGG_NO_F2
+    let hf2_2: bool = has2 && e2.f2_node != AGG_NO_F2
+    let hf2_3: bool = has3 && e3.f2_node != AGG_NO_F2
+
+    let sf0: view str = if hf2_0 { match ast.nodes[e0.f2_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+    let sf1: view str = if hf2_1 { match ast.nodes[e1.f2_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+    let sf2: view str = if hf2_2 { match ast.nodes[e2.f2_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+    let sf3: view str = if hf2_3 { match ast.nodes[e3.f2_node.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+
+    let ps0: u64 = if hp0 { find_key_slot(tmpl_keys, tmpl_len, pn0) } else { SLOT_NONE }
+    let ps1: u64 = if hp1 { find_key_slot(tmpl_keys, tmpl_len, pn1) } else { SLOT_NONE }
+    let ps2: u64 = if hp2 { find_key_slot(tmpl_keys, tmpl_len, pn2) } else { SLOT_NONE }
+    let ps3: u64 = if hp3 { find_key_slot(tmpl_keys, tmpl_len, pn3) } else { SLOT_NONE }
+
+    let fs0: u64 = find_key_slot(tmpl_keys, tmpl_len, fn0)
+    let fs1: u64 = find_key_slot(tmpl_keys, tmpl_len, fn1)
+    let fs2: u64 = if has2 { find_key_slot(tmpl_keys, tmpl_len, fn2) } else { SLOT_NONE }
+    let fs3: u64 = if has3 { find_key_slot(tmpl_keys, tmpl_len, fn3) } else { SLOT_NONE }
+
+    // Scalar accumulators (bit-exact integer-first up to 4e15 < 2^53 for both sum & avg!)
+    let lim: i64 = 4_000_000_000_000_000i64
+    let nlim: i64 = -4_000_000_000_000_000i64
+    let c0: u64 = 0u64; let i0: i64 = 0i64; let f0: f64 = 0.0; let ai0: bool = true; let err0: u8 = 0u8
+    let c1: u64 = 0u64; let i1: i64 = 0i64; let f1: f64 = 0.0; let ai1: bool = true; let err1: u8 = 0u8
+    let c2: u64 = 0u64; let i2: i64 = 0i64; let f2: f64 = 0.0; let ai2: bool = true; let err2: u8 = 0u8
+    let c3: u64 = 0u64; let i3: i64 = 0i64; let f3: f64 = 0.0; let ai3: bool = true; let err3: u8 = 0u8
+
+    // Pre-check shared predicate relationship (`ps3 == ps1` avoids re-testing active!)
+    let p3_eq_p1: bool = hp3 && hp1 && ps3 == ps1 && ps1 != SLOT_NONE
+    let p2_eq_p1: bool = hp2 && hp1 && ps2 == ps1 && ps1 != SLOT_NONE
+
+    for idx in 0u64..n {
+        let elem: view std.json.Value = items.get(idx)
+        match elem {
+            .Object { keys, values } => {
+                if values.len() >= tmpl_len && (idx == 0u64 || keys_match_template(keys, tmpl_keys, tmpl_len)) {
+                    // Agg 0
+                    if err0 == 0u8 && fs0 != SLOT_NONE {
+                        let ok0: bool = if !hp0 {
+                            true
+                        } else if ps0 != SLOT_NONE {
+                            is_truthy(values.get(ps0))
+                        } else {
+                            false
+                        }
+                        if ok0 {
+                            let vo: Option<view std.json.Value> = if hf2_0 { obj_get_view(values.get(fs0), sf0) } else { .Some(values.get(fs0)) }
+                            match vo {
+                                .Some(.Null) | .None => (),
+                                .Some(.Number { value }) => {
+                                    c0 += 1u64
+                                    if ai0 {
+                                        match parse_fast_i64(value.text) {
+                                            .Some(iv) => if iv > lim || iv < nlim || i0 > lim || i0 < nlim { ai0 = false; f0 = i0.to_f64() + iv.to_f64() } else { i0 += iv },
+                                            .None => { ai0 = false; match number_to_f64(value.text) { .Some(fv) => f0 = i0.to_f64() + fv, .None => err0 = 2u8 } },
+                                        }
+                                    } else {
+                                        match number_to_f64(value.text) { .Some(fv) => f0 += fv, .None => err0 = 2u8 }
+                                    }
+                                },
+                                .Some(_) => err0 = 1u8,
+                            }
+                        }
+                    }
+                    // Agg 1
+                    let ok1: bool = if !hp1 {
+                        true
+                    } else if ps1 != SLOT_NONE {
+                        is_truthy(values.get(ps1))
+                    } else {
+                        false
+                    }
+                    if err1 == 0u8 && ok1 && fs1 != SLOT_NONE {
+                        let vo: Option<view std.json.Value> = if hf2_1 { obj_get_view(values.get(fs1), sf1) } else { .Some(values.get(fs1)) }
+                        match vo {
+                            .Some(.Null) | .None => (),
+                            .Some(.Number { value }) => {
+                                c1 += 1u64
+                                if ai1 {
+                                    match parse_fast_i64(value.text) {
+                                        .Some(iv) => if iv > lim || iv < nlim || i1 > lim || i1 < nlim { ai1 = false; f1 = i1.to_f64() + iv.to_f64() } else { i1 += iv },
+                                        .None => { ai1 = false; match number_to_f64(value.text) { .Some(fv) => f1 = i1.to_f64() + fv, .None => err1 = 2u8 } },
+                                    }
+                                } else {
+                                    match number_to_f64(value.text) { .Some(fv) => f1 += fv, .None => err1 = 2u8 }
+                                }
+                            },
+                            .Some(_) => err1 = 1u8,
+                        }
+                    }
+                    // Agg 2
+                    if has2 && err2 == 0u8 && fs2 != SLOT_NONE {
+                        let ok2: bool = if !hp2 {
+                            true
+                        } else if p2_eq_p1 {
+                            ok1
+                        } else if ps2 != SLOT_NONE {
+                            is_truthy(values.get(ps2))
+                        } else {
+                            false
+                        }
+                        if ok2 {
+                            let vo: Option<view std.json.Value> = if hf2_2 { obj_get_view(values.get(fs2), sf2) } else { .Some(values.get(fs2)) }
+                            match vo {
+                                .Some(.Null) | .None => (),
+                                .Some(.Number { value }) => {
+                                    c2 += 1u64
+                                    if ai2 {
+                                        match parse_fast_i64(value.text) {
+                                            .Some(iv) => if iv > lim || iv < nlim || i2 > lim || i2 < nlim { ai2 = false; f2 = i2.to_f64() + iv.to_f64() } else { i2 += iv },
+                                            .None => { ai2 = false; match number_to_f64(value.text) { .Some(fv) => f2 = i2.to_f64() + fv, .None => err2 = 2u8 } },
+                                        }
+                                    } else {
+                                        match number_to_f64(value.text) { .Some(fv) => f2 += fv, .None => err2 = 2u8 }
+                                    }
+                                },
+                                .Some(_) => err2 = 1u8,
+                            }
+                        }
+                    }
+                    // Agg 3
+                    if has3 && err3 == 0u8 && fs3 != SLOT_NONE {
+                        let ok3: bool = if !hp3 {
+                            true
+                        } else if p3_eq_p1 {
+                            ok1
+                        } else if ps3 != SLOT_NONE {
+                            is_truthy(values.get(ps3))
+                        } else {
+                            false
+                        }
+                        if ok3 {
+                            let vo: Option<view std.json.Value> = if hf2_3 { obj_get_view(values.get(fs3), sf3) } else { .Some(values.get(fs3)) }
+                            match vo {
+                                .Some(.Null) | .None => (),
+                                .Some(.Number { value }) => {
+                                    c3 += 1u64
+                                    if ai3 {
+                                        match parse_fast_i64(value.text) {
+                                            .Some(iv) => if iv > lim || iv < nlim || i3 > lim || i3 < nlim { ai3 = false; f3 = i3.to_f64() + iv.to_f64() } else { i3 += iv },
+                                            .None => { ai3 = false; match number_to_f64(value.text) { .Some(fv) => f3 = i3.to_f64() + fv, .None => err3 = 2u8 } },
+                                        }
+                                    } else {
+                                        match number_to_f64(value.text) { .Some(fv) => f3 += fv, .None => err3 = 2u8 }
+                                    }
+                                },
+                                .Some(_) => err3 = 1u8,
+                            }
+                        }
+                    }
+                } else {
+                    // Heterogeneous element fallback via exact last-key-wins `obj_get_view`
+                    if err0 == 0u8 {
+                        let ok0: bool = !hp0 || match obj_get_view(elem, pn0) { .Some(pv) => is_truthy(pv), .None => false }
+                        if ok0 {
+                            let vo: Option<view std.json.Value> = match obj_get_view(elem, fn0) {
+                                .Some(v1) => if hf2_0 { obj_get_view(v1, sf0) } else { .Some(v1) },
+                                .None => .None,
+                            }
+                            match vo {
+                                .Some(.Null) | .None => (),
+                                .Some(.Number { value }) => {
+                                    c0 += 1u64
+                                    if ai0 {
+                                        match parse_fast_i64(value.text) {
+                                            .Some(iv) => if iv > lim || iv < nlim || i0 > lim || i0 < nlim { ai0 = false; f0 = i0.to_f64() + iv.to_f64() } else { i0 += iv },
+                                            .None => { ai0 = false; match number_to_f64(value.text) { .Some(fv) => f0 = i0.to_f64() + fv, .None => err0 = 2u8 } },
+                                        }
+                                    } else {
+                                        match number_to_f64(value.text) { .Some(fv) => f0 += fv, .None => err0 = 2u8 }
+                                    }
+                                },
+                                .Some(_) => err0 = 1u8,
+                            }
+                        }
+                    }
+                    if err1 == 0u8 {
+                        let ok1: bool = !hp1 || match obj_get_view(elem, pn1) { .Some(pv) => is_truthy(pv), .None => false }
+                        if ok1 {
+                            let vo: Option<view std.json.Value> = match obj_get_view(elem, fn1) {
+                                .Some(v1) => if hf2_1 { obj_get_view(v1, sf1) } else { .Some(v1) },
+                                .None => .None,
+                            }
+                            match vo {
+                                .Some(.Null) | .None => (),
+                                .Some(.Number { value }) => {
+                                    c1 += 1u64
+                                    if ai1 {
+                                        match parse_fast_i64(value.text) {
+                                            .Some(iv) => if iv > lim || iv < nlim || i1 > lim || i1 < nlim { ai1 = false; f1 = i1.to_f64() + iv.to_f64() } else { i1 += iv },
+                                            .None => { ai1 = false; match number_to_f64(value.text) { .Some(fv) => f1 = i1.to_f64() + fv, .None => err1 = 2u8 } },
+                                        }
+                                    } else {
+                                        match number_to_f64(value.text) { .Some(fv) => f1 += fv, .None => err1 = 2u8 }
+                                    }
+                                },
+                                .Some(_) => err1 = 1u8,
+                            }
+                        }
+                    }
+                    if has2 && err2 == 0u8 {
+                        let ok2: bool = !hp2 || match obj_get_view(elem, pn2) { .Some(pv) => is_truthy(pv), .None => false }
+                        if ok2 {
+                            let vo: Option<view std.json.Value> = match obj_get_view(elem, fn2) {
+                                .Some(v1) => if hf2_2 { obj_get_view(v1, sf2) } else { .Some(v1) },
+                                .None => .None,
+                            }
+                            match vo {
+                                .Some(.Null) | .None => (),
+                                .Some(.Number { value }) => {
+                                    c2 += 1u64
+                                    if ai2 {
+                                        match parse_fast_i64(value.text) {
+                                            .Some(iv) => if iv > lim || iv < nlim || i2 > lim || i2 < nlim { ai2 = false; f2 = i2.to_f64() + iv.to_f64() } else { i2 += iv },
+                                            .None => { ai2 = false; match number_to_f64(value.text) { .Some(fv) => f2 = i2.to_f64() + fv, .None => err2 = 2u8 } },
+                                        }
+                                    } else {
+                                        match number_to_f64(value.text) { .Some(fv) => f2 += fv, .None => err2 = 2u8 }
+                                    }
+                                },
+                                .Some(_) => err2 = 1u8,
+                            }
+                        }
+                    }
+                    if has3 && err3 == 0u8 {
+                        let ok3: bool = !hp3 || match obj_get_view(elem, pn3) { .Some(pv) => is_truthy(pv), .None => false }
+                        if ok3 {
+                            let vo: Option<view std.json.Value> = match obj_get_view(elem, fn3) {
+                                .Some(v1) => if hf2_3 { obj_get_view(v1, sf3) } else { .Some(v1) },
+                                .None => .None,
+                            }
+                            match vo {
+                                .Some(.Null) | .None => (),
+                                .Some(.Number { value }) => {
+                                    c3 += 1u64
+                                    if ai3 {
+                                        match parse_fast_i64(value.text) {
+                                            .Some(iv) => if iv > lim || iv < nlim || i3 > lim || i3 < nlim { ai3 = false; f3 = i3.to_f64() + iv.to_f64() } else { i3 += iv },
+                                            .None => { ai3 = false; match number_to_f64(value.text) { .Some(fv) => f3 = i3.to_f64() + fv, .None => err3 = 2u8 } },
+                                        }
+                                    } else {
+                                        match number_to_f64(value.text) { .Some(fv) => f3 += fv, .None => err3 = 2u8 }
+                                    }
+                                },
+                                .Some(_) => err3 = 1u8,
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // Report earliest entry error in exact left-to-right order
+    let err_arr: [u8; 4] = [err0, err1, err2, err3]
+    for a in 0u64..agg_count {
+        let em: u64 = active_map[a]
+        if err_arr[a] == 1u8 {
+            fail ctx_fail_runtime(mut ctx, source, entries[em].fn_offset, err_invalid_type("array[number]", .Array, 0u64))
+        } else if err_arr[a] == 2u8 {
+            fail ctx_fail_runtime(mut ctx, source, entries[em].fn_offset, .InvalidValue { message: "number is not a finite f64" })
+        }
+    }
+
+    let c_arr: [u64; 4] = [c0, c1, c2, c3]
+    let i_arr: [i64; 4] = [i0, i1, i2, i3]
+    let f_arr: [f64; 4] = [f0, f1, f2, f3]
+    let ai_arr: [bool; 4] = [ai0, ai1, ai2, ai3]
+
+    let out_keys: buf<str> = std.buf.new<str>()
+    let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out_keys.reserve(cnt)
+    out_vals.reserve(cnt)
+    let a_pos: u64 = 0u64
+    for m in 0u64..cnt {
+        out_keys.push(ast.kvps[start + m].key.clone())
+        let ek: u8 = entries[m].kind
+        if ek == 1u8 {
+            out_vals.push(std.json.Value.from_u64(n))
+        } else {
+            let ca: u64 = c_arr[a_pos]
+            let ia: i64 = i_arr[a_pos]
+            let fa: f64 = f_arr[a_pos]
+            let aia: bool = ai_arr[a_pos]
+            a_pos += 1u64
+            if ek == 3u8 || ek == 5u8 {
+                if ca == 0u64 {
+                    out_vals.push(.Null)
+                } else {
+                    let tot: f64 = if aia { ia.to_f64() } else { fa }
+                    let avg_val: f64 = tot / ca.to_f64()
+                    if !std.f64.is_finite(avg_val) {
+                        fail ctx_fail_runtime(mut ctx, source, entries[m].fn_offset, .InvalidValue { message: "average overflowed finite f64" })
+                    }
+                    out_vals.push(value_from_f64_clean(avg_val))
+                }
+            } else {
+                if ca == 0u64 {
+                    out_vals.push(std.json.Value.from_i64(0i64))
+                } else if aia {
+                    out_vals.push(std.json.Value.from_i64(ia))
+                } else {
+                    if !std.f64.is_finite(fa) {
+                        fail ctx_fail_runtime(mut ctx, source, entries[m].fn_offset, .InvalidValue { message: "sum overflowed finite f64" })
+                    }
+                    out_vals.push(value_from_f64_clean(fa))
+                }
+            }
+        }
+    }
+    .Some(.Object { keys: move out_keys, values: move out_vals })
+}
+
+/// Fused streaming `sum(Projection)` / `avg(Projection)` over a pure projection (`arr[*].x` or
+/// `arr[?pred].x`) with hoisted field strings, ZERO intermediate lists, ZERO clones!
+priv fn kernel_sum_or_avg_proj(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    offset: u64,
+    proj_node: NodeId,
+    is_avg: bool,
+    cur: std.json.Value,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    let (arr_node, rhs_node) = match ast.nodes[proj_node.index.to_u64()] {
+        .Projection { lhs, rhs, .. } => (lhs, rhs),
+        _ => return .Null,
+    }
+    let .Some(.List { items }) = eval_view_path(ast, arr_node, cur) else {
+        fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array[number]", .Null, 0u64))
+    }
+    let vs: [std.json.Value] = items.view_of()
+    let n: u64 = vs.len()
+    let count: u64 = 0u64
+    let all_int: bool = true
+    let int_acc: i64 = 0i64
+    let f_acc: f64 = 0.0
+    let limit: i64 = if is_avg { 4_000_000_000_000_000i64 } else { 4_000_000_000_000_000_000i64 }
+
+    let (has_cond, pred_node, val_node) = match ast.nodes[rhs_node.index.to_u64()] {
+        .Condition { predicate, then_node, .. } => (true, predicate, then_node),
+        _ => (false, rhs_node, rhs_node),
+    }
+    let pred_is_field: bool = has_cond && ((meta.node_meta[pred_node.index.to_u64()] & NF_FIELD) != 0u32)
+    let pred_fname: view str = if pred_is_field {
+        match ast.nodes[pred_node.index.to_u64()] { .Field { name: p, .. } => p, _ => "" }
+    } else { "" }
+    let fp: FastPred = if has_cond && !pred_is_field {
+        compile_fast_pred(ast, meta, pred_node)
+    } else {
+        FastPred { mode: .Fallback, a: make_empty_atom(), b: make_empty_atom() }
+    }
+    let (vkind, vf1, vf2) = classify_view_path2(ast, val_node)
+    let f1_name: view str = if vkind >= 1u8 {
+        match ast.nodes[vf1.to_u64()] { .Field { name: f, .. } => f, _ => "" }
+    } else { "" }
+    let f2_name: view str = if vkind == 2u8 {
+        match ast.nodes[vf2.to_u64()] { .Field { name: f, .. } => f, _ => "" }
+    } else { "" }
+
+    for i in 0u64..n {
+        if has_cond {
+            if pred_is_field {
+                match obj_get_view(vs[i], pred_fname) {
+                    .Some(pv) => if !is_truthy(pv) { continue },
+                    .None => continue,
+                }
+            } else if !eval_fast_pred(mut ctx, source, ast, meta, pred_node, fp, vs[i], depth + 1u64)? {
+                continue
+            }
+        }
+        let val_opt: Option<view std.json.Value> = if vkind == 1u8 {
+            obj_get_view(vs[i], f1_name)
+        } else if vkind == 2u8 {
+            match obj_get_view(vs[i], f1_name) {
+                .Some(mid) => obj_get_view(mid, f2_name),
+                .None => .None,
+            }
+        } else {
+            eval_view_path(ast, val_node, vs[i])
+        }
+        match val_opt {
+            .Some(.Null) | .None => (),
+            .Some(.Number { value }) => {
+                count += 1u64
+                if all_int {
+                    match parse_fast_i64(value.text) {
+                        .Some(iv) => {
+                            if iv > limit || iv < (0i64 - limit) || int_acc > limit || int_acc < (0i64 - limit) {
+                                all_int = false
+                                f_acc = int_acc.to_f64() + iv.to_f64()
+                            } else {
+                                int_acc += iv
+                            }
+                        },
+                        .None => {
+                            all_int = false
+                            match number_to_f64(value.text) {
+                                .Some(fv) => f_acc = int_acc.to_f64() + fv,
+                                .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidValue { message: "number is not a finite f64" }),
+                            }
+                        },
+                    }
+                } else {
+                    match number_to_f64(value.text) {
+                        .Some(fv) => f_acc += fv,
+                        .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidValue { message: "number is not a finite f64" }),
+                    }
+                }
+            },
+            .Some(_) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array[number]", .Array, 0u64)),
+        }
+    }
+    if is_avg {
+        if count == 0u64 {
+            return .Null
+        }
+        let total_f: f64 = if all_int { int_acc.to_f64() } else { f_acc }
+        let avg_val: f64 = total_f / count.to_f64()
+        if !std.f64.is_finite(avg_val) {
+            fail ctx_fail_runtime(mut ctx, source, offset, .InvalidValue { message: "average overflowed finite f64" })
+        }
+        return value_from_f64_clean(avg_val)
+    }
+    if count == 0u64 {
+        return std.json.Value.from_i64(0i64)
+    }
+    if all_int {
+        return std.json.Value.from_i64(int_acc)
+    }
+    if !std.f64.is_finite(f_acc) {
+        fail ctx_fail_runtime(mut ctx, source, offset, .InvalidValue { message: "sum overflowed finite f64" })
+    }
+    value_from_f64_clean(f_acc)
+}
+
+/// Checks if `arg_node` is a pure projection eligible for zero-alloc streaming `sum`/`avg`.
+@inline
+priv fn is_streamable_num_proj(ast: Ast, meta: AstMeta, arg_node: NodeId) -> bool {
+    if !is_pure_node(meta, arg_node) {
+        return false
+    }
+    match ast.nodes[arg_node.index.to_u64()] {
+        .Projection { lhs, rhs, .. } => {
+            if !is_view_node(meta, lhs) {
+                return false
+            }
+            if is_view_node(meta, rhs) {
+                return true
+            }
+            match ast.nodes[rhs.index.to_u64()] {
+                .Condition { then_node, .. } => is_view_node(meta, then_node),
+                _ => false,
+            }
+        },
+        _ => false,
     }
 }
 
@@ -704,57 +1893,371 @@ priv fn kernel_to_string(v: std.json.Value) -> std.json.Value {
 }
 
 // ---------------------------------------------------------------------------
-// Expref kernels (`map`, `max_by`, `min_by`, `sort_by`) over borrowed array
+// Zero-copy Expref kernels (`map`, `max_by`, `min_by`, `sort_by`) over borrowed seq
 // ---------------------------------------------------------------------------
 
-priv fn kernel_map_items(
+priv fn kernel_map_seq(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
+    meta: AstMeta,
     expr_node: NodeId,
-    items: buf<std.json.Value>,
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
     depth: u64,
-    max_depth: u64,
-) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
-    let n: u64 = items.len()
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     out.reserve(n)
+    if n == 0u64 {
+        return .List { items: move out }
+    }
+    if is_view_node(meta, expr_node) {
+        for i in 0u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            match eval_view_path(ast, expr_node, base[bi]) {
+                .Some(v) => out.push(v.to_owned()),
+                .None => out.push(.Null),
+            }
+        }
+        return .List { items: move out }
+    }
+    // Hoisted fast path for `map(&not_null(f0, f1[, f2[, f3]]), arr)` with template-key O(1) slots!
+    let eidx: u64 = expr_node.index.to_u64()
+    if node_fn_id(meta, eidx) == FN_NOT_NULL {
+        match ast.nodes[eidx] {
+            .Function { args_start, args_len, .. } => {
+                let al: u64 = args_len.to_u64()
+                if al >= 2u64 && al <= 4u64 {
+                    let s0: u64 = args_start.to_u64()
+                    let all_f: bool = for a in 0u64..al {
+                        if (meta.node_meta[ast.child_ids[s0 + a].index.to_u64()] & NF_FIELD) == 0u32 {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if all_f {
+                        let f0: view str = match ast.nodes[ast.child_ids[s0].index.to_u64()] { .Field { name: s, .. } => s, _ => "" }
+                        let f1: view str = match ast.nodes[ast.child_ids[s0 + 1u64].index.to_u64()] { .Field { name: s, .. } => s, _ => "" }
+                        let f2: view str = if al > 2u64 { match ast.nodes[ast.child_ids[s0 + 2u64].index.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+                        let f3: view str = if al > 3u64 { match ast.nodes[ast.child_ids[s0 + 3u64].index.to_u64()] { .Field { name: s, .. } => s, _ => "" } } else { "" }
+                        let b0: u64 = if use_idx { indices[0] } else { 0u64 }
+                        match base[b0] {
+                            .Object { keys: tk, values: tv } => {
+                                let tlen: u64 = if tk.len() < tv.len() { tk.len() } else { tv.len() }
+                                if tlen > 0u64 && keys_are_unique(tk, tlen) {
+                                    let sl0: u64 = find_key_slot(tk, tlen, f0)
+                                    let sl1: u64 = find_key_slot(tk, tlen, f1)
+                                    let sl2: u64 = if al > 2u64 { find_key_slot(tk, tlen, f2) } else { SLOT_NONE }
+                                    let sl3: u64 = if al > 3u64 { find_key_slot(tk, tlen, f3) } else { SLOT_NONE }
+                                    for i in 0u64..n {
+                                        let bi: u64 = if use_idx { indices[i] } else { i }
+                                        let el: view std.json.Value = base[bi]
+                                        let pushed: bool = match el {
+                                            .Object { keys, values } => {
+                                                if values.len() >= tlen && (i == 0u64 || keys_match_template(keys, tk, tlen)) {
+                                                    let found: Option<std.json.Value> = .None
+                                                    if sl0 != SLOT_NONE {
+                                                        let v0: view std.json.Value = values.get(sl0)
+                                                        if !(v0 is .Null) { found = .Some(v0.to_owned()) }
+                                                    }
+                                                    if (found is .None) && sl1 != SLOT_NONE {
+                                                        let v1: view std.json.Value = values.get(sl1)
+                                                        if !(v1 is .Null) { found = .Some(v1.to_owned()) }
+                                                    }
+                                                    if (found is .None) && sl2 != SLOT_NONE {
+                                                        let v2: view std.json.Value = values.get(sl2)
+                                                        if !(v2 is .Null) { found = .Some(v2.to_owned()) }
+                                                    }
+                                                    if (found is .None) && sl3 != SLOT_NONE {
+                                                        let v3: view std.json.Value = values.get(sl3)
+                                                        if !(v3 is .Null) { found = .Some(v3.to_owned()) }
+                                                    }
+                                                    out.push(found ?? .Null)
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            },
+                                            _ => false,
+                                        }
+                                        if !pushed {
+                                            out.push(eval_owned(mut ctx, source, ast, meta, expr_node, el, depth)?)
+                                        }
+                                    }
+                                    return .List { items: move out }
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
     for i in 0u64..n {
-        out.push(eval_owned(source, ast, expr_node, items.get(i), depth, max_depth)?)
+        let bi: u64 = if use_idx { indices[i] } else { i }
+        out.push(eval_owned(mut ctx, source, ast, meta, expr_node, base[bi], depth)?)
     }
     .List { items: move out }
 }
 
-priv fn kernel_min_or_max_by_items(
+/// Finds the winning `base` index for `min_by` / `max_by` over `(base, indices, use_idx)`.
+/// Uses zero-copy `eval_view_path` and register `i64`/`f64` tracking when `expr_node` is a view path!
+priv fn find_min_or_max_by_index(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
+    meta: AstMeta,
     offset: u64,
     expr_node: NodeId,
-    items: buf<std.json.Value>,
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
     is_max: bool,
     depth: u64,
-    max_depth: u64,
-) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
-    let n: u64 = items.len()
+) -> Option<u64> needs { CustomFunctions } fails { EvalErr } {
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
     if n == 0u64 {
-        return .Null
+        return .None
     }
-    let first_val: std.json.Value = eval_owned(source, ast, expr_node, items.get(0u64), depth, max_depth)?
+    let b0: u64 = if use_idx { indices[0] } else { 0u64 }
+
+    // Fast path: zero-copy view-path key expression (e.g. `&metrics.rps`, `&capacity`, `&score`)
+    if is_view_node(meta, expr_node) {
+        let (ekind, ef1, ef2) = classify_view_path2(ast, expr_node)
+        let ef1_name: view str = if ekind >= 1u8 { match ast.nodes[ef1.to_u64()] { .Field { name: f, .. } => f, _ => "" } } else { "" }
+        let ef2_name: view str = if ekind == 2u8 { match ast.nodes[ef2.to_u64()] { .Field { name: f, .. } => f, _ => "" } } else { "" }
+        let first_opt: Option<view std.json.Value> = if ekind == 1u8 {
+            obj_get_view(base[b0], ef1_name)
+        } else if ekind == 2u8 {
+            match obj_get_view(base[b0], ef1_name) { .Some(mid) => obj_get_view(mid, ef2_name), .None => .None }
+        } else {
+            eval_view_path(ast, expr_node, base[b0])
+        }
+        let entered_type: JmespathType = match first_opt {
+            .Some(v) => value_type(v),
+            .None => .Null,
+        }
+        if !(entered_type is .Number | .String) {
+            fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                expected: "expression->number|expression->string",
+                actual: entered_type.as_str(),
+                position: 1u64,
+                invocation: 1u64,
+            })
+        }
+        let best_bi: u64 = b0
+        if entered_type is .Number {
+            let use_int: bool = false
+            let best_i: i64 = 0i64
+            let best_f: f64 = 0.0
+            match first_opt {
+                .Some(.Number { value }) => match parse_fast_i64(value.text) {
+                    .Some(iv) => {
+                        use_int = true
+                        best_i = iv
+                    },
+                    .None => best_f = number_to_f64(value.text) ?? 0.0,
+                },
+                _ => (),
+            }
+            if ekind == 1u8 {
+                for i in 1u64..n {
+                    let bi: u64 = if use_idx { indices[i] } else { i }
+                    match obj_get_view(base[bi], ef1_name) {
+                        .Some(.Number { value }) => {
+                            if use_int {
+                                match parse_fast_i64(value.text) {
+                                    .Some(iv) => {
+                                        if (is_max && iv > best_i) || (!is_max && iv < best_i) {
+                                            best_i = iv
+                                            best_bi = bi
+                                        }
+                                    },
+                                    .None => {
+                                        use_int = false
+                                        best_f = best_i.to_f64()
+                                        let fv: f64 = number_to_f64(value.text) ?? 0.0
+                                        if (is_max && fv > best_f) || (!is_max && fv < best_f) {
+                                            best_f = fv
+                                            best_bi = bi
+                                        }
+                                    },
+                                }
+                            } else {
+                                let fv: f64 = number_to_f64(value.text) ?? 0.0
+                                if (is_max && fv > best_f) || (!is_max && fv < best_f) {
+                                    best_f = fv
+                                    best_bi = bi
+                                }
+                            }
+                        },
+                        .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                            expected: "expression->number",
+                            actual: value_type(other).as_str(),
+                            position: 1u64,
+                            invocation: i,
+                        }),
+                        .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                            expected: "expression->number",
+                            actual: "null",
+                            position: 1u64,
+                            invocation: i,
+                        }),
+                    }
+                }
+            } else if ekind == 2u8 {
+                for i in 1u64..n {
+                    let bi: u64 = if use_idx { indices[i] } else { i }
+                    let cur_opt: Option<view std.json.Value> = match obj_get_view(base[bi], ef1_name) {
+                        .Some(mid) => obj_get_view(mid, ef2_name),
+                        .None => .None,
+                    }
+                    match cur_opt {
+                        .Some(.Number { value }) => {
+                            if use_int {
+                                match parse_fast_i64(value.text) {
+                                    .Some(iv) => {
+                                        if (is_max && iv > best_i) || (!is_max && iv < best_i) {
+                                            best_i = iv
+                                            best_bi = bi
+                                        }
+                                    },
+                                    .None => {
+                                        use_int = false
+                                        best_f = best_i.to_f64()
+                                        let fv: f64 = number_to_f64(value.text) ?? 0.0
+                                        if (is_max && fv > best_f) || (!is_max && fv < best_f) {
+                                            best_f = fv
+                                            best_bi = bi
+                                        }
+                                    },
+                                }
+                            } else {
+                                let fv: f64 = number_to_f64(value.text) ?? 0.0
+                                if (is_max && fv > best_f) || (!is_max && fv < best_f) {
+                                    best_f = fv
+                                    best_bi = bi
+                                }
+                            }
+                        },
+                        .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                            expected: "expression->number",
+                            actual: value_type(other).as_str(),
+                            position: 1u64,
+                            invocation: i,
+                        }),
+                        .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                            expected: "expression->number",
+                            actual: "null",
+                            position: 1u64,
+                            invocation: i,
+                        }),
+                    }
+                }
+            } else {
+                for i in 1u64..n {
+                    let bi: u64 = if use_idx { indices[i] } else { i }
+                    match eval_view_path(ast, expr_node, base[bi]) {
+                        .Some(.Number { value }) => {
+                            if use_int {
+                                match parse_fast_i64(value.text) {
+                                    .Some(iv) => {
+                                        if (is_max && iv > best_i) || (!is_max && iv < best_i) {
+                                            best_i = iv
+                                            best_bi = bi
+                                        }
+                                    },
+                                    .None => {
+                                        use_int = false
+                                        best_f = best_i.to_f64()
+                                        let fv: f64 = number_to_f64(value.text) ?? 0.0
+                                        if (is_max && fv > best_f) || (!is_max && fv < best_f) {
+                                            best_f = fv
+                                            best_bi = bi
+                                        }
+                                    },
+                                }
+                            } else {
+                                let fv: f64 = number_to_f64(value.text) ?? 0.0
+                                if (is_max && fv > best_f) || (!is_max && fv < best_f) {
+                                    best_f = fv
+                                    best_bi = bi
+                                }
+                            }
+                        },
+                        .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                            expected: "expression->number",
+                            actual: value_type(other).as_str(),
+                            position: 1u64,
+                            invocation: i,
+                        }),
+                        .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                            expected: "expression->number",
+                            actual: "null",
+                            position: 1u64,
+                            invocation: i,
+                        }),
+                    }
+                }
+            }
+            return .Some(best_bi)
+        }
+        // String key view path
+        let best_s: str = match first_opt {
+            .Some(.Str { value }) => value.clone(),
+            _ => "",
+        }
+        for i in 1u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            match eval_view_path(ast, expr_node, base[bi]) {
+                .Some(.Str { value }) => {
+                    let ord: Ordering = std.text.cmp(value, best_s)
+                    if (is_max && (ord is Ordering.Greater)) || (!is_max && (ord is Ordering.Less)) {
+                        best_bi = bi
+                        best_s = value.clone()
+                    }
+                },
+                .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                    expected: "expression->string",
+                    actual: value_type(other).as_str(),
+                    position: 1u64,
+                    invocation: i,
+                }),
+                .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                    expected: "expression->string",
+                    actual: "null",
+                    position: 1u64,
+                    invocation: i,
+                }),
+            }
+        }
+        return .Some(best_bi)
+    }
+
+    // General non-view expref path
+    let first_val: std.json.Value = eval_owned(mut ctx, source, ast, meta, expr_node, base[b0], depth)?
     let entered_type: JmespathType = value_type(first_val)
     if !(entered_type is .Number | .String) {
-        fail JmespathError.runtime(source, offset, .InvalidReturnType {
+        fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
             expected: "expression->number|expression->string",
             actual: entered_type.as_str(),
             position: 1u64,
             invocation: 1u64,
         })
     }
-    let best_idx: u64 = 0u64
+    let best_bi: u64 = b0
     let best_key: std.json.Value = move first_val
     for i in 1u64..n {
-        let mapped: std.json.Value = eval_owned(source, ast, expr_node, items.get(i), depth, max_depth)?
+        let bi: u64 = if use_idx { indices[i] } else { i }
+        let mapped: std.json.Value = eval_owned(mut ctx, source, ast, meta, expr_node, base[bi], depth)?
         let mtype: JmespathType = value_type(mapped)
         if mtype != entered_type {
-            fail JmespathError.runtime(source, offset, .InvalidReturnType {
+            fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
                 expected: "expression->${entered_type.as_str()}",
                 actual: mtype.as_str(),
                 position: 1u64,
@@ -767,50 +2270,351 @@ priv fn kernel_min_or_max_by_items(
             _ => Ordering.Equal,
         }
         if (is_max && (ord is Ordering.Greater)) || (!is_max && (ord is Ordering.Less)) {
-            best_idx = i
+            best_bi = bi
             best_key = move mapped
         }
     }
-    items.get(best_idx).clone()
+    .Some(best_bi)
 }
 
-priv fn kernel_sort_by_items(
+/// Stable Top-K partial sort for `sort_by(arr, &expref) | [:K].rhs` (`K <= N / 3`).
+/// Evaluates & validates `&expref` on all `N` elements for exact JMESPath error semantics while
+/// maintaining only the `K` smallest keys (1-comparison rejection for ~80% of items).
+priv fn sort_by_topk_indices(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
+    meta: AstMeta,
     offset: u64,
     expr_node: NodeId,
-    items: buf<std.json.Value>,
+    base: [std.json.Value],
+    k_limit: u64,
     depth: u64,
-    max_depth: u64,
-) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
-    let n: u64 = items.len()
-    if n == 0u64 {
-        return .List { items: std.buf.new<std.json.Value>() }
+) -> Vec<u64> needs { CustomFunctions } fails { EvalErr } {
+    let n: u64 = base.len()
+    if n == 0u64 || k_limit == 0u64 {
+        return Vec.new<u64>()
     }
-    let first_val: std.json.Value = eval_owned(source, ast, expr_node, items.get(0u64), depth, max_depth)?
+    let k_eff: u64 = if k_limit < n { k_limit } else { n }
+    if is_view_node(meta, expr_node) {
+        let (ekind, ef1, ef2) = classify_view_path2(ast, expr_node)
+        let ef1_name: view str = if ekind >= 1u8 { match ast.nodes[ef1.to_u64()] { .Field { name: f, .. } => f, _ => "" } } else { "" }
+        let ef2_name: view str = if ekind == 2u8 { match ast.nodes[ef2.to_u64()] { .Field { name: f, .. } => f, _ => "" } } else { "" }
+        let first_opt: Option<view std.json.Value> = if ekind == 1u8 {
+            obj_get_view(base[0], ef1_name)
+        } else if ekind == 2u8 {
+            match obj_get_view(base[0], ef1_name) { .Some(mid) => obj_get_view(mid, ef2_name), .None => .None }
+        } else {
+            eval_view_path(ast, expr_node, base[0])
+        }
+        match first_opt {
+            .Some(.Number { value: n0 }) => match parse_fast_i64(n0.text) {
+                .Some(iv0) => {
+                    if ekind == 1u8 && k_eff <= 16u64 {
+                        let top_arr: [IntSortKey; 16] = [IntSortKey { val: 0i64, pos: 0u32, base_idx: 0u32 }; 16]
+                        top_arr[0] = IntSortKey { val: iv0, pos: 0u32, base_idx: 0u32 }
+                        let tlen: u64 = 1u64
+                        let worst_val: i64 = iv0
+                        let fallback_float: bool = for i in 1u64..n {
+                            match obj_get_view(base[i], ef1_name) {
+                                .Some(.Number { value }) => match parse_fast_i64(value.text) {
+                                    .Some(iv) => {
+                                        if tlen < k_eff {
+                                            let j: u64 = tlen
+                                            while j > 0u64 && top_arr[j - 1u64].val > iv {
+                                                top_arr[j] = top_arr[j - 1u64]
+                                                j -= 1u64
+                                            }
+                                            top_arr[j] = IntSortKey { val: iv, pos: i.to_u32(), base_idx: i.to_u32() }
+                                            tlen += 1u64
+                                            worst_val = top_arr[tlen - 1u64].val
+                                        } else if iv < worst_val {
+                                            let j: u64 = k_eff - 1u64
+                                            while j > 0u64 && top_arr[j - 1u64].val > iv {
+                                                top_arr[j] = top_arr[j - 1u64]
+                                                j -= 1u64
+                                            }
+                                            top_arr[j] = IntSortKey { val: iv, pos: i.to_u32(), base_idx: i.to_u32() }
+                                            worst_val = top_arr[k_eff - 1u64].val
+                                        }
+                                    },
+                                    .None => break true,
+                                },
+                                .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                                    expected: "expression->number",
+                                    actual: value_type(other).as_str(),
+                                    position: 1u64,
+                                    invocation: i,
+                                }),
+                                .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                                    expected: "expression->number",
+                                    actual: "null",
+                                    position: 1u64,
+                                    invocation: i,
+                                }),
+                            }
+                        } else {
+                            false
+                        }
+                        if !fallback_float {
+                            let out: Vec<u64> = Vec.with_capacity<u64>(tlen)
+                            for i in 0u64..tlen {
+                                out.push(top_arr[i].base_idx.to_u64())
+                            }
+                            return out
+                        }
+                    } else {
+                        let top: Vec<IntSortKey> = Vec.with_capacity<IntSortKey>(k_eff)
+                        top.push(IntSortKey { val: iv0, pos: 0u32, base_idx: 0u32 })
+                        let worst_val: i64 = iv0
+                        let fallback_float: bool = for i in 1u64..n {
+                            let cur_opt: Option<view std.json.Value> = if ekind == 1u8 {
+                                obj_get_view(base[i], ef1_name)
+                            } else if ekind == 2u8 {
+                                match obj_get_view(base[i], ef1_name) { .Some(mid) => obj_get_view(mid, ef2_name), .None => .None }
+                            } else {
+                                eval_view_path(ast, expr_node, base[i])
+                            }
+                            match cur_opt {
+                                .Some(.Number { value }) => match parse_fast_i64(value.text) {
+                                    .Some(iv) => {
+                                        let tlen: u64 = top.len()
+                                        if tlen < k_eff {
+                                            top.push(IntSortKey { val: iv, pos: i.to_u32(), base_idx: i.to_u32() })
+                                            let j: u64 = tlen
+                                            while j > 0u64 && top[j - 1u64].val > iv {
+                                                top[j] = top[j - 1u64]
+                                                j -= 1u64
+                                            }
+                                            top[j] = IntSortKey { val: iv, pos: i.to_u32(), base_idx: i.to_u32() }
+                                            worst_val = top[tlen].val
+                                        } else if iv < worst_val {
+                                            let j: u64 = k_eff - 1u64
+                                            while j > 0u64 && top[j - 1u64].val > iv {
+                                                top[j] = top[j - 1u64]
+                                                j -= 1u64
+                                            }
+                                            top[j] = IntSortKey { val: iv, pos: i.to_u32(), base_idx: i.to_u32() }
+                                            worst_val = top[k_eff - 1u64].val
+                                        }
+                                    },
+                                    .None => break true,
+                                },
+                                .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                                    expected: "expression->number",
+                                    actual: value_type(other).as_str(),
+                                    position: 1u64,
+                                    invocation: i,
+                                }),
+                                .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                                    expected: "expression->number",
+                                    actual: "null",
+                                    position: 1u64,
+                                    invocation: i,
+                                }),
+                            }
+                        } else {
+                            false
+                        }
+                        if !fallback_float {
+                            let out: Vec<u64> = Vec.with_capacity<u64>(k_eff)
+                            for i in 0u64..top.len() {
+                                out.push(top[i].base_idx.to_u64())
+                            }
+                            return out
+                        }
+                    }
+                },
+                .None => (),
+            },
+            _ => (),
+        }
+    }
+    // General fallback: full sort + truncate to `k_eff`
+    let empty: [u64] = []
+    let full: Vec<u64> = sort_by_seq_indices(mut ctx, source, ast, meta, offset, expr_node, base, empty, false, depth)?
+    if full.len() > k_eff {
+        full.truncate(k_eff)
+    }
+    full
+}
+
+/// Computes sorted `base` indices for `sort_by` over `(base, indices, use_idx)` with ZERO
+/// cloning of array elements, hoisted 1-/2-field view lookup, and exact `IntSortKey` fast path.
+priv fn sort_by_seq_indices(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
+    offset: u64,
+    expr_node: NodeId,
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+    depth: u64,
+) -> Vec<u64> needs { CustomFunctions } fails { EvalErr } {
+    let n: u64 = if use_idx { indices.len() } else { base.len() }
+    if n == 0u64 {
+        return Vec.new<u64>()
+    }
+    let b0: u64 = if use_idx { indices[0] } else { 0u64 }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+
+    // Fast path: view-path expref (e.g. `&score`, `&latency_ms`, `&capacity`, `&metrics.rps`)
+    if is_view_node(meta, expr_node) {
+        let (ekind, ef1, ef2) = classify_view_path2(ast, expr_node)
+        let ef1_name: view str = if ekind >= 1u8 { match ast.nodes[ef1.to_u64()] { .Field { name: f, .. } => f, _ => "" } } else { "" }
+        let ef2_name: view str = if ekind == 2u8 { match ast.nodes[ef2.to_u64()] { .Field { name: f, .. } => f, _ => "" } } else { "" }
+        let first_opt: Option<view std.json.Value> = if ekind == 1u8 {
+            obj_get_view(base[b0], ef1_name)
+        } else if ekind == 2u8 {
+            match obj_get_view(base[b0], ef1_name) { .Some(mid) => obj_get_view(mid, ef2_name), .None => .None }
+        } else {
+            eval_view_path(ast, expr_node, base[b0])
+        }
+        let first_type: JmespathType = match first_opt {
+            .Some(v) => value_type(v),
+            .None => .Null,
+        }
+        if !(first_type is .Number | .String) {
+            fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                expected: "expression->string|expression->number",
+                actual: first_type.as_str(),
+                position: 1u64,
+                invocation: 1u64,
+            })
+        }
+        if first_type is .Number {
+            let ikeys: Vec<IntSortKey> = Vec.with_capacity<IntSortKey>(n)
+            let fkeys: Vec<NumSortKey> = Vec.new<NumSortKey>()
+            let all_int: bool = true
+            match first_opt {
+                .Some(.Number { value }) => match parse_fast_i64(value.text) {
+                    .Some(iv) => ikeys.push(IntSortKey { val: iv, pos: 0u32, base_idx: b0.to_u32() }),
+                    .None => {
+                        all_int = false
+                        fkeys.reserve(n)
+                        fkeys.push(NumSortKey { val: number_to_f64(value.text) ?? 0.0, pos: 0u32, base_idx: b0.to_u32() })
+                    },
+                },
+                _ => (),
+            }
+            for i in 1u64..n {
+                let bi: u64 = if use_idx { indices[i] } else { i }
+                let cur_opt: Option<view std.json.Value> = if ekind == 1u8 {
+                    obj_get_view(base[bi], ef1_name)
+                } else if ekind == 2u8 {
+                    match obj_get_view(base[bi], ef1_name) { .Some(mid) => obj_get_view(mid, ef2_name), .None => .None }
+                } else {
+                    eval_view_path(ast, expr_node, base[bi])
+                }
+                match cur_opt {
+                    .Some(.Number { value }) => {
+                        if all_int {
+                            match parse_fast_i64(value.text) {
+                                .Some(iv) => ikeys.push(IntSortKey { val: iv, pos: i.to_u32(), base_idx: bi.to_u32() }),
+                                .None => {
+                                    all_int = false
+                                    fkeys.reserve(n)
+                                    for k in 0u64..ikeys.len() {
+                                        let ik: IntSortKey = ikeys[k]
+                                        fkeys.push(NumSortKey { val: ik.val.to_f64(), pos: ik.pos, base_idx: ik.base_idx })
+                                    }
+                                    fkeys.push(NumSortKey { val: number_to_f64(value.text) ?? 0.0, pos: i.to_u32(), base_idx: bi.to_u32() })
+                                },
+                            }
+                        } else {
+                            fkeys.push(NumSortKey { val: number_to_f64(value.text) ?? 0.0, pos: i.to_u32(), base_idx: bi.to_u32() })
+                        }
+                    },
+                    .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                        expected: "expression->number",
+                        actual: value_type(other).as_str(),
+                        position: 1u64,
+                        invocation: i,
+                    }),
+                    .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                        expected: "expression->number",
+                        actual: "null",
+                        position: 1u64,
+                        invocation: i,
+                    }),
+                }
+            }
+            if all_int {
+                sort_int_keys(mut ikeys)
+                for i in 0u64..n {
+                    out.push(ikeys[i].base_idx.to_u64())
+                }
+            } else {
+                sort_num_keys(mut fkeys)
+                for i in 0u64..n {
+                    out.push(fkeys[i].base_idx.to_u64())
+                }
+            }
+            return out
+        }
+        // String key view path
+        let skeys: Vec<StrSortKey> = Vec.with_capacity<StrSortKey>(n)
+        let s0: str = match first_opt {
+            .Some(.Str { value }) => value.clone(),
+            _ => "",
+        }
+        skeys.push(StrSortKey { val: move s0, pos: 0u32, base_idx: b0.to_u32() })
+        for i in 1u64..n {
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            match eval_view_path(ast, expr_node, base[bi]) {
+                .Some(.Str { value }) => skeys.push(StrSortKey { val: value.clone(), pos: i.to_u32(), base_idx: bi.to_u32() }),
+                .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                    expected: "expression->string",
+                    actual: value_type(other).as_str(),
+                    position: 1u64,
+                    invocation: i,
+                }),
+                .None => fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
+                    expected: "expression->string",
+                    actual: "null",
+                    position: 1u64,
+                    invocation: i,
+                }),
+            }
+        }
+        skeys.sort_by { (a: StrSortKey, b: StrSortKey) -> Ordering =>
+            match std.text.cmp(a.val, b.val) {
+                Ordering.Equal => if a.pos < b.pos { Ordering.Less } else if a.pos > b.pos { Ordering.Greater } else { Ordering.Equal },
+                ord => ord,
+            }
+        }
+        for i in 0u64..n {
+            out.push(skeys[i].base_idx.to_u64())
+        }
+        return out
+    }
+
+    // General non-view expref path
+    let first_val: std.json.Value = eval_owned(mut ctx, source, ast, meta, expr_node, base[b0], depth)?
     let first_type: JmespathType = value_type(first_val)
     if !(first_type is .Number | .String) {
-        fail JmespathError.runtime(source, offset, .InvalidReturnType {
+        fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
             expected: "expression->string|expression->number",
             actual: first_type.as_str(),
             position: 1u64,
             invocation: 1u64,
         })
     }
-    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    out.reserve(n)
     if first_type is .Number {
-        let keys: Vec<NumSortKey> = Vec.with_capacity<NumSortKey>(n)
+        let fkeys: Vec<NumSortKey> = Vec.with_capacity<NumSortKey>(n)
         let f0: f64 = match first_val {
             .Number { value } => number_to_f64(value.text) ?? 0.0,
             _ => 0.0,
         }
-        keys.push(NumSortKey { val: f0, idx: 0u64 })
+        fkeys.push(NumSortKey { val: f0, pos: 0u32, base_idx: b0.to_u32() })
         for i in 1u64..n {
-            let mapped: std.json.Value = eval_owned(source, ast, expr_node, items.get(i), depth, max_depth)?
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            let mapped: std.json.Value = eval_owned(mut ctx, source, ast, meta, expr_node, base[bi], depth)?
             let mtype: JmespathType = value_type(mapped)
             if mtype != first_type {
-                fail JmespathError.runtime(source, offset, .InvalidReturnType {
+                fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
                     expected: "expression->${first_type.as_str()}",
                     actual: mtype.as_str(),
                     position: 1u64,
@@ -821,30 +2625,25 @@ priv fn kernel_sort_by_items(
                 .Number { value } => number_to_f64(value.text) ?? 0.0,
                 _ => 0.0,
             }
-            keys.push(NumSortKey { val: fv, idx: i })
+            fkeys.push(NumSortKey { val: fv, pos: i.to_u32(), base_idx: bi.to_u32() })
         }
-        keys.sort_by { (a: NumSortKey, b: NumSortKey) -> Ordering =>
-            if a.val < b.val { Ordering.Less }
-            else if a.val > b.val { Ordering.Greater }
-            else if a.idx < b.idx { Ordering.Less }
-            else if a.idx > b.idx { Ordering.Greater }
-            else { Ordering.Equal }
-        }
+        sort_num_keys(mut fkeys)
         for i in 0u64..n {
-            out.push(items.get(keys[i].idx).clone())
+            out.push(fkeys[i].base_idx.to_u64())
         }
     } else {
-        let keys: Vec<StrSortKey> = Vec.with_capacity<StrSortKey>(n)
+        let skeys: Vec<StrSortKey> = Vec.with_capacity<StrSortKey>(n)
         let s0: str = match first_val {
             .Str { value } => value.clone(),
             _ => "",
         }
-        keys.push(StrSortKey { val: move s0, idx: 0u64 })
+        skeys.push(StrSortKey { val: move s0, pos: 0u32, base_idx: b0.to_u32() })
         for i in 1u64..n {
-            let mapped: std.json.Value = eval_owned(source, ast, expr_node, items.get(i), depth, max_depth)?
+            let bi: u64 = if use_idx { indices[i] } else { i }
+            let mapped: std.json.Value = eval_owned(mut ctx, source, ast, meta, expr_node, base[bi], depth)?
             let mtype: JmespathType = value_type(mapped)
             if mtype != first_type {
-                fail JmespathError.runtime(source, offset, .InvalidReturnType {
+                fail ctx_fail_runtime(mut ctx, source, offset, .InvalidReturnType {
                     expected: "expression->${first_type.as_str()}",
                     actual: mtype.as_str(),
                     position: 1u64,
@@ -855,120 +2654,189 @@ priv fn kernel_sort_by_items(
                 .Str { value } => value.clone(),
                 _ => "",
             }
-            keys.push(StrSortKey { val: move sv, idx: i })
+            skeys.push(StrSortKey { val: move sv, pos: i.to_u32(), base_idx: bi.to_u32() })
         }
-        keys.sort_by { (a: StrSortKey, b: StrSortKey) -> Ordering =>
+        skeys.sort_by { (a: StrSortKey, b: StrSortKey) -> Ordering =>
             match std.text.cmp(a.val, b.val) {
-                Ordering.Equal => if a.idx < b.idx { Ordering.Less } else if a.idx > b.idx { Ordering.Greater } else { Ordering.Equal },
+                Ordering.Equal => if a.pos < b.pos { Ordering.Less } else if a.pos > b.pos { Ordering.Greater } else { Ordering.Equal },
                 ord => ord,
             }
         }
         for i in 0u64..n {
-            out.push(items.get(keys[i].idx).clone())
+            out.push(skeys[i].base_idx.to_u64())
         }
     }
-    .List { items: move out }
+    out
 }
 
-// ---------------------------------------------------------------------------
-// Dispatch: zero-copy view-path evaluation for 1-arg / 2-arg / variadic calls
-// ---------------------------------------------------------------------------
-
-@derive(Copy)
-priv enum UnaryOp {
-    Abs,
-    Avg,
-    Ceil,
-    Floor,
-    Keys,
-    Values,
-    Length,
-    Max,
-    Min,
-    Reverse,
-    Sort,
-    Sum,
-    ToArray,
-    ToNumber,
-    ToString,
-}
-
-@inline
-priv fn run_unary_op(op: UnaryOp, v: std.json.Value) -> std.json.Value fails { RuntimeError } {
-    match op {
-        .Abs => kernel_abs(v)?,
-        .Avg => kernel_avg(v)?,
-        .Ceil => kernel_ceil(v)?,
-        .Floor => kernel_floor(v)?,
-        .Keys => kernel_keys(v)?,
-        .Values => kernel_values(v)?,
-        .Length => kernel_length(v)?,
-        .Max => kernel_min_or_max(v, true)?,
-        .Min => kernel_min_or_max(v, false)?,
-        .Reverse => kernel_reverse(v)?,
-        .Sort => kernel_sort(v)?,
-        .Sum => kernel_sum(v)?,
-        .ToArray => kernel_to_array(v),
-        .ToNumber => kernel_to_number(v),
-        .ToString => kernel_to_string(v),
-    }
-}
-
-@derive(Copy)
-priv enum BinaryOp {
-    Contains,
-    StartsWith,
-    EndsWith,
-    Join,
-}
-
-@inline
-priv fn run_binary_op(op: BinaryOp, a: std.json.Value, b: std.json.Value) -> std.json.Value fails { RuntimeError } {
-    match op {
-        .Contains => kernel_contains(a, b)?,
-        .StartsWith => kernel_starts_with(a, b)?,
-        .EndsWith => kernel_ends_with(a, b)?,
-        .Join => kernel_join(a, b)?,
-    }
-}
-
-/// Runs a 1-arg built-in kernel borrowing `arg0` directly when `arg0` is a view path.
-priv fn call_unary_builtin(
+/// Evaluates a function call whose current node `@` is a borrowed sequence `(base, indices, use_idx)`.
+priv fn eval_function_on_seq(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
+    meta: AstMeta,
+    offset: u64,
+    name: str,
+    fn_id: u32,
+    args_start: u64,
+    args_len: u64,
+    base: [std.json.Value],
+    indices: [u64],
+    use_idx: bool,
+    depth: u64,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    if args_len == 1u64 && is_identity_node(meta, ast.child_ids[args_start]) {
+        match fn_id {
+            FN_LENGTH => {
+                let n: u64 = if use_idx { indices.len() } else { base.len() }
+                return std.json.Value.from_u64(n)
+            },
+            FN_TYPE => return .Str { value: "array" },
+            FN_SUM => return try { kernel_sum_seq(base, indices, use_idx)? } catch { e => fail ctx_fail_runtime(mut ctx, source, offset, move e) },
+            FN_AVG => return try { kernel_avg_seq(base, indices, use_idx)? } catch { e => fail ctx_fail_runtime(mut ctx, source, offset, move e) },
+            FN_MIN => {
+                let win: Option<u64> = try { find_min_or_max_index(base, indices, use_idx, false)? } catch { e => fail ctx_fail_runtime(mut ctx, source, offset, move e) }
+                return match win { .Some(bi) => base[bi].clone(), .None => .Null }
+            },
+            FN_MAX => {
+                let win: Option<u64> = try { find_min_or_max_index(base, indices, use_idx, true)? } catch { e => fail ctx_fail_runtime(mut ctx, source, offset, move e) }
+                return match win { .Some(bi) => base[bi].clone(), .None => .Null }
+            },
+            FN_REVERSE => {
+                let n: u64 = if use_idx { indices.len() } else { base.len() }
+                let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                out.reserve(n)
+                let i: u64 = n
+                while i > 0u64 {
+                    i -= 1u64
+                    let bi: u64 = if use_idx { indices[i] } else { i }
+                    out.push(base[bi].clone())
+                }
+                return .List { items: move out }
+            },
+            FN_SORT => {
+                let sorted: Vec<u64> = try { sort_seq_indices(base, indices, use_idx)? } catch { e => fail ctx_fail_runtime(mut ctx, source, offset, move e) }
+                return materialize_seq(base, sorted.view_of(), true)
+            },
+            FN_TO_ARRAY => return materialize_seq(base, indices, use_idx),
+            _ => (),
+        }
+    }
+    if args_len == 2u64 {
+        let a0: NodeId = ast.child_ids[args_start]
+        let a1: NodeId = ast.child_ids[args_start + 1u64]
+        if fn_id == FN_JOIN && is_identity_node(meta, a1) {
+            let glue: std.json.Value = eval_on_seq(mut ctx, source, ast, meta, a0, base, indices, use_idx, depth)?
+            return try { kernel_join_seq(glue, base, indices, use_idx)? } catch { e => fail ctx_fail_runtime(mut ctx, source, offset, move e) }
+        }
+        if fn_id == FN_MAP && is_identity_node(meta, a1) {
+            match unwrap_expref_arg(ast, a0) {
+                .Some(expr_node) => return kernel_map_seq(mut ctx, source, ast, meta, expr_node, base, indices, use_idx, depth)?,
+                .None => (),
+            }
+        }
+        if (fn_id == FN_SORT_BY || fn_id == FN_MIN_BY || fn_id == FN_MAX_BY) && is_identity_node(meta, a0) {
+            match unwrap_expref_arg(ast, a1) {
+                .Some(expr_node) => {
+                    if fn_id == FN_SORT_BY {
+                        let sorted: Vec<u64> = sort_by_seq_indices(mut ctx, source, ast, meta, offset, expr_node, base, indices, use_idx, depth)?
+                        return materialize_seq(base, sorted.view_of(), true)
+                    }
+                    let win: Option<u64> = find_min_or_max_by_index(mut ctx, source, ast, meta, offset, expr_node, base, indices, use_idx, fn_id == FN_MAX_BY, depth)?
+                    return match win { .Some(bi) => base[bi].clone(), .None => .Null }
+                },
+                .None => (),
+            }
+        }
+    }
+    let mat: std.json.Value = materialize_seq(base, indices, use_idx)
+    eval_function_call(mut ctx, source, ast, meta, offset, name, fn_id, args_start, args_len, mat, depth)?
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch: O(1) `BuiltinId` match jump table + zero-copy view/slice arguments
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn run_unary_fn(fn_id: u32, v: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match fn_id {
+        FN_ABS => kernel_abs(v)?,
+        FN_AVG => kernel_avg(v)?,
+        FN_CEIL => kernel_ceil(v)?,
+        FN_FLOOR => kernel_floor(v)?,
+        FN_KEYS => kernel_keys(v)?,
+        FN_VALUES => kernel_values(v)?,
+        FN_LENGTH => kernel_length(v)?,
+        FN_MAX => kernel_min_or_max(v, true)?,
+        FN_MIN => kernel_min_or_max(v, false)?,
+        FN_REVERSE => kernel_reverse(v)?,
+        FN_SORT => kernel_sort(v)?,
+        FN_SUM => kernel_sum(v)?,
+        FN_TO_ARRAY => kernel_to_array(v),
+        FN_TO_NUMBER => kernel_to_number(v),
+        FN_TO_STRING => kernel_to_string(v),
+        _ => .Null,
+    }
+}
+
+@inline
+priv fn run_binary_fn(fn_id: u32, a: std.json.Value, b: std.json.Value) -> std.json.Value fails { RuntimeError } {
+    match fn_id {
+        FN_CONTAINS => kernel_contains(a, b)?,
+        FN_STARTS_WITH => kernel_starts_with(a, b)?,
+        FN_ENDS_WITH => kernel_ends_with(a, b)?,
+        FN_JOIN => kernel_join(a, b)?,
+        _ => .Null,
+    }
+}
+
+priv fn call_unary_builtin(
+    mut ctx: EvalCtx,
+    source: str,
+    ast: Ast,
+    meta: AstMeta,
     offset: u64,
     args_start: u64,
     args_len: u64,
     expected: str,
     cur: std.json.Value,
     depth: u64,
-    max_depth: u64,
-    op: UnaryOp,
-) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
-    try { check_arity(args_len, 1u64, false)? } catch {
-        e => fail JmespathError.runtime(source, offset, move e),
+    fn_id: u32,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    if args_len != 1u64 {
+        let err: RuntimeError = if args_len < 1u64 {
+            .NotEnoughArguments { expected: 1u64, actual: args_len }
+        } else {
+            .TooManyArguments { expected: 1u64, actual: args_len }
+        }
+        fail ctx_fail_runtime(mut ctx, source, offset, move err)
     }
     let a0: NodeId = ast.child_ids[args_start]
-    if is_view_path(ast, a0) {
+    if is_view_node(meta, a0) {
         return try {
             match eval_view_path(ast, a0, cur) {
-                .Some(v) => run_unary_op(op, v)?,
-                .None => run_unary_op(op, .Null)?,
+                .Some(v) => run_unary_fn(fn_id, v)?,
+                .None => run_unary_fn(fn_id, .Null)?,
             }
         } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
+            e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
         }
     }
-    let v0: std.json.Value = eval_arg_json(source, ast, offset, a0, expected, 0u64, cur, depth, max_depth)?
-    try { run_unary_op(op, v0)? } catch {
-        e => fail JmespathError.runtime(source, offset, move e),
+    // Fused streaming `sum(Projection)` / `avg(Projection)` without intermediate list allocation!
+    if (fn_id == FN_SUM || fn_id == FN_AVG) && is_streamable_num_proj(ast, meta, a0) {
+        return kernel_sum_or_avg_proj(mut ctx, source, ast, meta, offset, a0, fn_id == FN_AVG, cur, depth)?
+    }
+    let v0: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a0, expected, 0u64, cur, depth)?
+    try { run_unary_fn(fn_id, v0)? } catch {
+        e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
     }
 }
 
-/// Runs a 2-arg built-in kernel borrowing view-path arguments directly without cloning.
 priv fn call_binary_builtin(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
+    meta: AstMeta,
     offset: u64,
     args_start: u64,
     args_len: u64,
@@ -976,290 +2844,344 @@ priv fn call_binary_builtin(
     exp1: str,
     cur: std.json.Value,
     depth: u64,
-    max_depth: u64,
-    op: BinaryOp,
-) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
-    try { check_arity(args_len, 2u64, false)? } catch {
-        e => fail JmespathError.runtime(source, offset, move e),
+    fn_id: u32,
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    if args_len != 2u64 {
+        let err: RuntimeError = if args_len < 2u64 {
+            .NotEnoughArguments { expected: 2u64, actual: args_len }
+        } else {
+            .TooManyArguments { expected: 2u64, actual: args_len }
+        }
+        fail ctx_fail_runtime(mut ctx, source, offset, move err)
     }
     let a0: NodeId = ast.child_ids[args_start]
     let a1: NodeId = ast.child_ids[args_start + 1u64]
-    let v0_view: bool = is_view_path(ast, a0)
-    let v1_view: bool = is_view_path(ast, a1)
+    let v0_view: bool = is_view_node(meta, a0)
+    let v1_view: bool = is_view_node(meta, a1)
     if v0_view && v1_view {
         let p0: Option<view std.json.Value> = eval_view_path(ast, a0, cur)
         let p1: Option<view std.json.Value> = eval_view_path(ast, a1, cur)
         return try {
             match (p0, p1) {
-                (.Some(x), .Some(y)) => run_binary_op(op, x, y)?,
-                (.Some(x), .None) => run_binary_op(op, x, .Null)?,
-                (.None, .Some(y)) => run_binary_op(op, .Null, y)?,
-                (.None, .None) => run_binary_op(op, .Null, .Null)?,
+                (.Some(x), .Some(y)) => run_binary_fn(fn_id, x, y)?,
+                (.Some(x), .None) => run_binary_fn(fn_id, x, .Null)?,
+                (.None, .Some(y)) => run_binary_fn(fn_id, .Null, y)?,
+                (.None, .None) => run_binary_fn(fn_id, .Null, .Null)?,
             }
         } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
+            e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
         }
     }
     if v0_view {
         let p0: Option<view std.json.Value> = eval_view_path(ast, a0, cur)
-        let y: std.json.Value = eval_arg_json(source, ast, offset, a1, exp1, 1u64, cur, depth, max_depth)?
+        let y: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a1, exp1, 1u64, cur, depth)?
         return try {
             match p0 {
-                .Some(x) => run_binary_op(op, x, y)?,
-                .None => run_binary_op(op, .Null, y)?,
+                .Some(x) => run_binary_fn(fn_id, x, y)?,
+                .None => run_binary_fn(fn_id, .Null, y)?,
             }
         } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
+            e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
         }
     }
     if v1_view {
-        let x: std.json.Value = eval_arg_json(source, ast, offset, a0, exp0, 0u64, cur, depth, max_depth)?
+        let x: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a0, exp0, 0u64, cur, depth)?
         let p1: Option<view std.json.Value> = eval_view_path(ast, a1, cur)
         return try {
             match p1 {
-                .Some(y) => run_binary_op(op, x, y)?,
-                .None => run_binary_op(op, x, .Null)?,
+                .Some(y) => run_binary_fn(fn_id, x, y)?,
+                .None => run_binary_fn(fn_id, x, .Null)?,
             }
         } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
+            e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
         }
     }
-    let x: std.json.Value = eval_arg_json(source, ast, offset, a0, exp0, 0u64, cur, depth, max_depth)?
-    let y: std.json.Value = eval_arg_json(source, ast, offset, a1, exp1, 1u64, cur, depth, max_depth)?
-    try { run_binary_op(op, x, y)? } catch {
-        e => fail JmespathError.runtime(source, offset, move e),
+    let x: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a0, exp0, 0u64, cur, depth)?
+    let y: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a1, exp1, 1u64, cur, depth)?
+    try { run_binary_fn(fn_id, x, y)? } catch {
+        e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
     }
 }
 
-/// Evaluates any JMESPath function call (all 26 built-ins + `CustomFunctions` service fallback).
+/// Evaluates any JMESPath function call via O(1) `BuiltinId` match + `CustomFunctions` fallback.
 priv fn eval_function_call(
+    mut ctx: EvalCtx,
     source: str,
     ast: Ast,
+    meta: AstMeta,
     offset: u64,
     name: str,
+    fn_id: u32,
     args_start: u64,
     args_len: u64,
     cur: std.json.Value,
     depth: u64,
-    max_depth: u64,
-) -> std.json.Value needs { CustomFunctions } fails { JmespathError } {
-    if name == "abs" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "number", cur, depth, max_depth, .Abs)?
-    }
-    if name == "avg" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[number]", cur, depth, max_depth, .Avg)?
-    }
-    if name == "ceil" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "number", cur, depth, max_depth, .Ceil)?
-    }
-    if name == "floor" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "number", cur, depth, max_depth, .Floor)?
-    }
-    if name == "keys" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "object", cur, depth, max_depth, .Keys)?
-    }
-    if name == "values" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "object", cur, depth, max_depth, .Values)?
-    }
-    if name == "length" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "array|object|string", cur, depth, max_depth, .Length)?
-    }
-    if name == "max" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[string]|array[number]", cur, depth, max_depth, .Max)?
-    }
-    if name == "min" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[string]|array[number]", cur, depth, max_depth, .Min)?
-    }
-    if name == "reverse" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "array|string", cur, depth, max_depth, .Reverse)?
-    }
-    if name == "sort" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[string]|array[number]", cur, depth, max_depth, .Sort)?
-    }
-    if name == "sum" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "array[number]", cur, depth, max_depth, .Sum)?
-    }
-    if name == "to_array" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "any", cur, depth, max_depth, .ToArray)?
-    }
-    if name == "to_number" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "any", cur, depth, max_depth, .ToNumber)?
-    }
-    if name == "to_string" {
-        return call_unary_builtin(source, ast, offset, args_start, args_len, "object|array|boolean|number|string|null", cur, depth, max_depth, .ToString)?
-    }
-    if name == "type" {
-        try { check_arity(args_len, 1u64, false)? } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
-        }
-        let a0: NodeId = ast.child_ids[args_start]
-        if ast.nodes[a0.index.to_u64()] is .Expref { .. } {
-            return .Str { value: "expref" }
-        }
-        if is_view_path(ast, a0) {
-            let t: JmespathType = match eval_view_path(ast, a0, cur) {
-                .Some(v) => value_type(v),
-                .None => .Null,
-            }
-            return .Str { value: t.as_str() }
-        }
-        let v0: std.json.Value = eval_owned(source, ast, a0, cur, depth, max_depth)?
-        return .Str { value: value_type(v0).as_str() }
-    }
-    if name == "contains" {
-        try { check_arity(args_len, 2u64, false)? } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
-        }
-        let a0: NodeId = ast.child_ids[args_start]
-        let a1: NodeId = ast.child_ids[args_start + 1u64]
-        if ast.nodes[a1.index.to_u64()] is .Expref { .. } {
-            let h: std.json.Value = eval_arg_json(source, ast, offset, a0, "string|array", 0u64, cur, depth, max_depth)?
-            if !(h is .List { .. } | .Str { .. }) {
-                fail JmespathError.runtime(source, offset, err_invalid_type("string|array", value_type(h), 0u64))
-            }
-            return .Bool { value: false }
-        }
-        return call_binary_builtin(source, ast, offset, args_start, args_len, "string|array", "any", cur, depth, max_depth, .Contains)?
-    }
-    if name == "starts_with" {
-        return call_binary_builtin(source, ast, offset, args_start, args_len, "string", "string", cur, depth, max_depth, .StartsWith)?
-    }
-    if name == "ends_with" {
-        return call_binary_builtin(source, ast, offset, args_start, args_len, "string", "string", cur, depth, max_depth, .EndsWith)?
-    }
-    if name == "join" {
-        return call_binary_builtin(source, ast, offset, args_start, args_len, "string", "array[string]", cur, depth, max_depth, .Join)?
-    }
-    if name == "merge" {
-        try { check_arity(args_len, 1u64, true)? } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
-        }
-        let acc: ObjectAcc = ObjectAcc.new()
-        for i in 0u64..args_len {
-            let ai: NodeId = ast.child_ids[args_start + i]
-            if is_view_path(ast, ai) {
-                match eval_view_path(ast, ai, cur) {
-                    .Some(.Object { keys, values }) => {
-                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
-                        for j in 0u64..n {
-                            acc.set(keys.get(j).clone(), values.get(j).clone())
-                        }
-                    },
-                    .Some(other) => fail JmespathError.runtime(source, offset, err_invalid_type("object", value_type(other), i)),
-                    .None => fail JmespathError.runtime(source, offset, err_invalid_type("object", .Null, i)),
+) -> std.json.Value needs { CustomFunctions } fails { EvalErr } {
+    match fn_id {
+        FN_ABS => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "number", cur, depth, FN_ABS)?,
+        FN_AVG => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "array[number]", cur, depth, FN_AVG)?,
+        FN_CEIL => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "number", cur, depth, FN_CEIL)?,
+        FN_FLOOR => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "number", cur, depth, FN_FLOOR)?,
+        FN_KEYS => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "object", cur, depth, FN_KEYS)?,
+        FN_VALUES => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "object", cur, depth, FN_VALUES)?,
+        FN_LENGTH => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "array|object|string", cur, depth, FN_LENGTH)?,
+        FN_MAX => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "array[string]|array[number]", cur, depth, FN_MAX)?,
+        FN_MIN => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "array[string]|array[number]", cur, depth, FN_MIN)?,
+        FN_REVERSE => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "array|string", cur, depth, FN_REVERSE)?,
+        FN_SORT => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "array[string]|array[number]", cur, depth, FN_SORT)?,
+        FN_SUM => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "array[number]", cur, depth, FN_SUM)?,
+        FN_TO_ARRAY => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "any", cur, depth, FN_TO_ARRAY)?,
+        FN_TO_NUMBER => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "any", cur, depth, FN_TO_NUMBER)?,
+        FN_TO_STRING => call_unary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "object|array|boolean|number|string|null", cur, depth, FN_TO_STRING)?,
+        FN_TYPE => {
+            if args_len != 1u64 {
+                let err: RuntimeError = if args_len < 1u64 {
+                    .NotEnoughArguments { expected: 1u64, actual: args_len }
+                } else {
+                    .TooManyArguments { expected: 1u64, actual: args_len }
                 }
-            } else {
-                let v: std.json.Value = eval_arg_json(source, ast, offset, ai, "object", i, cur, depth, max_depth)?
-                match v {
-                    .Object { keys, values } => {
-                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
-                        for j in 0u64..n {
-                            acc.set(keys.get(j).clone(), values.get(j).clone())
-                        }
-                    },
-                    other => fail JmespathError.runtime(source, offset, err_invalid_type("object", value_type(other), i)),
-                }
+                fail ctx_fail_runtime(mut ctx, source, offset, move err)
             }
-        }
-        return acc.finish()
-    }
-    if name == "not_null" {
-        try { check_arity(args_len, 1u64, true)? } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
-        }
-        let found: Option<std.json.Value> = .None
-        for i in 0u64..args_len {
-            let ai: NodeId = ast.child_ids[args_start + i]
-            if is_view_path(ast, ai) {
-                if found is .None {
+            let a0: NodeId = ast.child_ids[args_start]
+            if ast.nodes[a0.index.to_u64()] is .Expref { .. } {
+                return .Str { value: "expref" }
+            }
+            if is_view_node(meta, a0) {
+                let t: JmespathType = match eval_view_path(ast, a0, cur) {
+                    .Some(v) => value_type(v),
+                    .None => .Null,
+                }
+                return .Str { value: t.as_str() }
+            }
+            let v0: std.json.Value = eval_owned(mut ctx, source, ast, meta, a0, cur, depth)?
+            .Str { value: value_type(v0).as_str() }
+        },
+        FN_CONTAINS => {
+            if args_len != 2u64 {
+                let err: RuntimeError = if args_len < 2u64 {
+                    .NotEnoughArguments { expected: 2u64, actual: args_len }
+                } else {
+                    .TooManyArguments { expected: 2u64, actual: args_len }
+                }
+                fail ctx_fail_runtime(mut ctx, source, offset, move err)
+            }
+            let a0: NodeId = ast.child_ids[args_start]
+            let a1: NodeId = ast.child_ids[args_start + 1u64]
+            if ast.nodes[a1.index.to_u64()] is .Expref { .. } {
+                let h: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a0, "string|array", 0u64, cur, depth)?
+                if !(h is .List { .. } | .Str { .. }) {
+                    fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("string|array", value_type(h), 0u64))
+                }
+                return .Bool { value: false }
+            }
+            call_binary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "string|array", "any", cur, depth, FN_CONTAINS)?
+        },
+        FN_STARTS_WITH => call_binary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "string", "string", cur, depth, FN_STARTS_WITH)?,
+        FN_ENDS_WITH => call_binary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "string", "string", cur, depth, FN_ENDS_WITH)?,
+        FN_JOIN => call_binary_builtin(mut ctx, source, ast, meta, offset, args_start, args_len, "string", "array[string]", cur, depth, FN_JOIN)?,
+        FN_MERGE => {
+            if args_len < 1u64 {
+                fail ctx_fail_runtime(mut ctx, source, offset, .NotEnoughArguments { expected: 1u64, actual: args_len })
+            }
+            let acc: ObjectAcc = ObjectAcc.new()
+            for i in 0u64..args_len {
+                let ai: NodeId = ast.child_ids[args_start + i]
+                if is_view_node(meta, ai) {
                     match eval_view_path(ast, ai, cur) {
-                        .Some(v) => if !(v is .Null) { found = .Some(v.to_owned()) },
-                        .None => (),
+                        .Some(.Object { keys, values }) => {
+                            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                            let ks: [str] = keys.view_of()
+                            let vs: [std.json.Value] = values.view_of()
+                            for j in 0u64..n {
+                                acc.set(ks[j].clone(), vs[j].clone())
+                            }
+                        },
+                        .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("object", value_type(other), i)),
+                        .None => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("object", .Null, i)),
+                    }
+                } else {
+                    let v: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, ai, "object", i, cur, depth)?
+                    match v {
+                        .Object { keys, values } => {
+                            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                            let ks: [str] = keys.view_of()
+                            let vs: [std.json.Value] = values.view_of()
+                            for j in 0u64..n {
+                                acc.set(ks[j].clone(), vs[j].clone())
+                            }
+                        },
+                        other => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("object", value_type(other), i)),
                     }
                 }
-            } else {
-                let v: std.json.Value = eval_arg_json(source, ast, offset, ai, "any", i, cur, depth, max_depth)?
-                if found is .None && !(v is .Null) {
-                    found = .Some(move v)
+            }
+            acc.finish()
+        },
+        FN_NOT_NULL => {
+            if args_len < 1u64 {
+                fail ctx_fail_runtime(mut ctx, source, offset, .NotEnoughArguments { expected: 1u64, actual: args_len })
+            }
+            let found: Option<std.json.Value> = .None
+            for i in 0u64..args_len {
+                let ai: NodeId = ast.child_ids[args_start + i]
+                let aidx: u64 = ai.index.to_u64()
+                let aflags: u32 = meta.node_meta[aidx]
+                if (aflags & NF_VIEW_PATH) != 0u32 {
+                    if found is .None {
+                        if (aflags & NF_FIELD) != 0u32 {
+                            match ast.nodes[aidx] {
+                                .Field { name: fname, .. } => match obj_get_view(cur, fname) {
+                                    .Some(v) => if !(v is .Null) { found = .Some(v.to_owned()) },
+                                    .None => (),
+                                },
+                                _ => (),
+                            }
+                        } else {
+                            match eval_view_path(ast, ai, cur) {
+                                .Some(v) => if !(v is .Null) { found = .Some(v.to_owned()) },
+                                .None => (),
+                            }
+                        }
+                    }
+                } else {
+                    let v: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, ai, "any", i, cur, depth)?
+                    if found is .None && !(v is .Null) {
+                        found = .Some(move v)
+                    }
                 }
             }
-        }
-        return found ?? .Null
-    }
-    if name == "map" {
-        try { check_arity(args_len, 2u64, false)? } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
-        }
-        let a0: NodeId = ast.child_ids[args_start]
-        let a1: NodeId = ast.child_ids[args_start + 1u64]
-        let .Some(expr_node) = unwrap_expref_arg(ast, a0) else {
-            let bad0: std.json.Value = eval_owned(source, ast, a0, cur, depth, max_depth)?
-            fail JmespathError.runtime(source, offset, err_invalid_type("expref", value_type(bad0), 0u64))
-        }
-        if is_view_path(ast, a1) {
-            return match eval_view_path(ast, a1, cur) {
-                .Some(.List { items }) => kernel_map_items(source, ast, expr_node, items, depth, max_depth)?,
-                .Some(other) => fail JmespathError.runtime(source, offset, err_invalid_type("array", value_type(other), 1u64)),
-                .None => fail JmespathError.runtime(source, offset, err_invalid_type("array", .Null, 1u64)),
+            found ?? .Null
+        },
+        FN_MAP => {
+            if args_len != 2u64 {
+                let err: RuntimeError = if args_len < 2u64 {
+                    .NotEnoughArguments { expected: 2u64, actual: args_len }
+                } else {
+                    .TooManyArguments { expected: 2u64, actual: args_len }
+                }
+                fail ctx_fail_runtime(mut ctx, source, offset, move err)
             }
-        }
-        let arr: std.json.Value = eval_arg_json(source, ast, offset, a1, "array", 1u64, cur, depth, max_depth)?
-        return match arr {
-            .List { items } => kernel_map_items(source, ast, expr_node, items, depth, max_depth)?,
-            other => fail JmespathError.runtime(source, offset, err_invalid_type("array", value_type(other), 1u64)),
-        }
-    }
-    if name == "max_by" || name == "min_by" || name == "sort_by" {
-        try { check_arity(args_len, 2u64, false)? } catch {
-            e => fail JmespathError.runtime(source, offset, move e),
-        }
-        let a0: NodeId = ast.child_ids[args_start]
-        let a1: NodeId = ast.child_ids[args_start + 1u64]
-        let .Some(expr_node) = unwrap_expref_arg(ast, a1) else {
-            // Validate arg0 is array first (or evaluate it) before reporting arg1 type error.
-            let _ = eval_arg_json(source, ast, offset, a0, "array", 0u64, cur, depth, max_depth)?
-            let bad1: std.json.Value = eval_owned(source, ast, a1, cur, depth, max_depth)?
-            fail JmespathError.runtime(source, offset, err_invalid_type("expref", value_type(bad1), 1u64))
-        }
-        if is_view_path(ast, a0) {
-            return match eval_view_path(ast, a0, cur) {
-                .Some(.List { items }) => {
-                    if name == "sort_by" {
-                        kernel_sort_by_items(source, ast, offset, expr_node, items, depth, max_depth)?
-                    } else {
-                        kernel_min_or_max_by_items(source, ast, offset, expr_node, items, name == "max_by", depth, max_depth)?
+            let a0: NodeId = ast.child_ids[args_start]
+            let a1: NodeId = ast.child_ids[args_start + 1u64]
+            let .Some(expr_node) = unwrap_expref_arg(ast, a0) else {
+                let bad0: std.json.Value = eval_owned(mut ctx, source, ast, meta, a0, cur, depth)?
+                fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("expref", value_type(bad0), 0u64))
+            }
+            if is_view_node(meta, a1) {
+                return match eval_view_path(ast, a1, cur) {
+                    .Some(.List { items }) => {
+                        let empty: [u64] = []
+                        kernel_map_seq(mut ctx, source, ast, meta, expr_node, items.view_of(), empty, false, depth)?
+                    },
+                    .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", value_type(other), 1u64)),
+                    .None => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", .Null, 1u64)),
+                }
+            }
+            // Zero-clone `map(&expr, arr_view[start:stop:step])`!
+            match ast.nodes[a1.index.to_u64()] {
+                .Subexpr { lhs: arr_n, rhs: sl_proj, .. } => {
+                    if is_view_node(meta, arr_n) {
+                        match ast.nodes[sl_proj.index.to_u64()] {
+                            .Projection { lhs: sl_n, rhs: sl_rhs, .. } => {
+                                if is_identity_node(meta, sl_rhs) {
+                                    match ast.nodes[sl_n.index.to_u64()] {
+                                        .Slice { offset: s_off, start, stop, step } => {
+                                            if step == 0i32 {
+                                                fail ctx_fail_runtime(mut ctx, source, s_off, .InvalidSlice)
+                                            }
+                                            return match eval_view_path(ast, arr_n, cur) {
+                                                .Some(.List { items }) => {
+                                                    let vs: [std.json.Value] = items.view_of()
+                                                    let empty: [u64] = []
+                                                    let idx_slice: Vec<u64> = slice_seq_indices(vs, empty, false, start, stop, step)
+                                                    kernel_map_seq(mut ctx, source, ast, meta, expr_node, vs, idx_slice.view_of(), true, depth)?
+                                                },
+                                                _ => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", .Null, 1u64)),
+                                            }
+                                        },
+                                        _ => (),
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
                     }
                 },
-                .Some(other) => fail JmespathError.runtime(source, offset, err_invalid_type("array", value_type(other), 0u64)),
-                .None => fail JmespathError.runtime(source, offset, err_invalid_type("array", .Null, 0u64)),
+                _ => (),
             }
-        }
-        let arr: std.json.Value = eval_arg_json(source, ast, offset, a0, "array", 0u64, cur, depth, max_depth)?
-        return match arr {
-            .List { items } => {
-                if name == "sort_by" {
-                    kernel_sort_by_items(source, ast, offset, expr_node, items, depth, max_depth)?
+            let arr: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a1, "array", 1u64, cur, depth)?
+            match arr {
+                .List { items } => {
+                    let empty: [u64] = []
+                    kernel_map_seq(mut ctx, source, ast, meta, expr_node, items.view_of(), empty, false, depth)?
+                },
+                other => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", value_type(other), 1u64)),
+            }
+        },
+        FN_MAX_BY | FN_MIN_BY | FN_SORT_BY => {
+            if args_len != 2u64 {
+                let err: RuntimeError = if args_len < 2u64 {
+                    .NotEnoughArguments { expected: 2u64, actual: args_len }
                 } else {
-                    kernel_min_or_max_by_items(source, ast, offset, expr_node, items, name == "max_by", depth, max_depth)?
+                    .TooManyArguments { expected: 2u64, actual: args_len }
                 }
-            },
-            other => fail JmespathError.runtime(source, offset, err_invalid_type("array", value_type(other), 0u64)),
-        }
-    }
-
-    // Fall back to user-provided `CustomFunctions` service layer.
-    let owned_args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(args_len)
-    for i in 0u64..args_len {
-        let ai: NodeId = ast.child_ids[args_start + i]
-        owned_args.push(eval_arg_json(source, ast, offset, ai, "json", i, cur, depth, max_depth)?)
-    }
-    let custom_res: Option<std.json.Value> = try {
-        CustomFunctions.call(name, owned_args.view_of())?
-    } catch {
-        e => fail JmespathError.runtime(source, offset, move e),
-    }
-    match move custom_res {
-        .Some(v) => move v,
-        .None => fail JmespathError.runtime(source, offset, .UnknownFunction { name: name.clone() }),
+                fail ctx_fail_runtime(mut ctx, source, offset, move err)
+            }
+            let a0: NodeId = ast.child_ids[args_start]
+            let a1: NodeId = ast.child_ids[args_start + 1u64]
+            let .Some(expr_node) = unwrap_expref_arg(ast, a1) else {
+                let _ = eval_arg_json(mut ctx, source, ast, meta, offset, a0, "array", 0u64, cur, depth)?
+                let bad1: std.json.Value = eval_owned(mut ctx, source, ast, meta, a1, cur, depth)?
+                fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("expref", value_type(bad1), 1u64))
+            }
+            if is_view_node(meta, a0) {
+                return match eval_view_path(ast, a0, cur) {
+                    .Some(.List { items }) => {
+                        let vs: [std.json.Value] = items.view_of()
+                        let empty: [u64] = []
+                        if fn_id == FN_SORT_BY {
+                            let sorted: Vec<u64> = sort_by_seq_indices(mut ctx, source, ast, meta, offset, expr_node, vs, empty, false, depth)?
+                            materialize_seq(vs, sorted.view_of(), true)
+                        } else {
+                            let win: Option<u64> = find_min_or_max_by_index(mut ctx, source, ast, meta, offset, expr_node, vs, empty, false, fn_id == FN_MAX_BY, depth)?
+                            match win { .Some(bi) => vs[bi].clone(), .None => .Null }
+                        }
+                    },
+                    .Some(other) => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", value_type(other), 0u64)),
+                    .None => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", .Null, 0u64)),
+                }
+            }
+            let arr: std.json.Value = eval_arg_json(mut ctx, source, ast, meta, offset, a0, "array", 0u64, cur, depth)?
+            match arr {
+                .List { items } => {
+                    let vs: [std.json.Value] = items.view_of()
+                    let empty: [u64] = []
+                    if fn_id == FN_SORT_BY {
+                        let sorted: Vec<u64> = sort_by_seq_indices(mut ctx, source, ast, meta, offset, expr_node, vs, empty, false, depth)?
+                        materialize_seq(vs, sorted.view_of(), true)
+                    } else {
+                        let win: Option<u64> = find_min_or_max_by_index(mut ctx, source, ast, meta, offset, expr_node, vs, empty, false, fn_id == FN_MAX_BY, depth)?
+                        match win { .Some(bi) => vs[bi].clone(), .None => .Null }
+                    }
+                },
+                other => fail ctx_fail_runtime(mut ctx, source, offset, err_invalid_type("array", value_type(other), 0u64)),
+            }
+        },
+        _ => {
+            // Fall back to user-provided `CustomFunctions` service layer.
+            let owned_args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(args_len)
+            for i in 0u64..args_len {
+                let ai: NodeId = ast.child_ids[args_start + i]
+                owned_args.push(eval_arg_json(mut ctx, source, ast, meta, offset, ai, "json", i, cur, depth)?)
+            }
+            let custom_res: Option<std.json.Value> = try {
+                CustomFunctions.call(name, owned_args.view_of())?
+            } catch {
+                e => fail ctx_fail_runtime(mut ctx, source, offset, move e),
+            }
+            match move custom_res {
+                .Some(v) => move v,
+                .None => fail ctx_fail_runtime(mut ctx, source, offset, .UnknownFunction { name: name.clone() }),
+            }
+        },
     }
 }

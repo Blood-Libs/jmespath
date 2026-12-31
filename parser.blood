@@ -1,495 +1,1047 @@
 /// Top-down operator precedence (Pratt) parser for JMESPath expressions.
 ///
-/// Emits a flat-arena `Ast` with bounded recursion depth (`max_depth = 128`).
+/// Streams tokens directly from `[u8]` with 2-token compact lookahead (zero `Vec<SpannedToken>`
+/// allocation), reusable scratch stacks, 0-byte internal error propagation, and builds a
+/// flat-arena `Ast` plus precomputed `AstMeta` for O(1) evaluation dispatch.
 namespace jmespath
 
 /// Maximum binding power of a token that stops a projection RHS.
 priv const PROJECTION_STOP: u64 = 10
 
-/// Pratt parser state building a contiguous flat-arena `Ast`.
+/// Zero-byte internal error sentinel; detailed `JmespathError` is stored on `Parser.err`.
+@derive(Copy)
+priv struct ParseErr {}
+
+/// Compact token tags for the zero-allocation streaming lexer inside `Parser`.
+priv const TK_EOF: u8 = 0u8
+priv const TK_IDENT: u8 = 1u8
+priv const TK_QUOTED_IDENT: u8 = 2u8
+priv const TK_NUMBER: u8 = 3u8
+priv const TK_LITERAL: u8 = 4u8
+priv const TK_DOT: u8 = 5u8
+priv const TK_STAR: u8 = 6u8
+priv const TK_FLATTEN: u8 = 7u8
+priv const TK_AND: u8 = 8u8
+priv const TK_OR: u8 = 9u8
+priv const TK_PIPE: u8 = 10u8
+priv const TK_FILTER: u8 = 11u8
+priv const TK_LBRACKET: u8 = 12u8
+priv const TK_RBRACKET: u8 = 13u8
+priv const TK_COMMA: u8 = 14u8
+priv const TK_COLON: u8 = 15u8
+priv const TK_NOT: u8 = 16u8
+priv const TK_NE: u8 = 17u8
+priv const TK_EQ: u8 = 18u8
+priv const TK_GT: u8 = 19u8
+priv const TK_GTE: u8 = 20u8
+priv const TK_LT: u8 = 21u8
+priv const TK_LTE: u8 = 22u8
+priv const TK_AT: u8 = 23u8
+priv const TK_AMP: u8 = 24u8
+priv const TK_LPAREN: u8 = 25u8
+priv const TK_RPAREN: u8 = 26u8
+priv const TK_LBRACE: u8 = 27u8
+priv const TK_RBRACE: u8 = 28u8
+
+priv const ESCAPED_STR_END: u64 = 0xffff_ffff_ffff_ffffu64
+
+@derive(Copy)
+priv struct MiniTok {
+    priv tag: u8,
+    priv aux: u32,
+    priv off: u64,
+    priv end: u64,
+}
+
+/// Direct O(1) binding-power lookup table indexed by `MiniTok.tag` (`0..=28`).
+priv const TOK_LBP: [u8; 32] = [
+    0u8,  // 0: EOF
+    0u8,  // 1: IDENT
+    0u8,  // 2: QUOTED_IDENT
+    0u8,  // 3: NUMBER
+    0u8,  // 4: LITERAL
+    40u8, // 5: DOT
+    20u8, // 6: STAR
+    9u8,  // 7: FLATTEN
+    3u8,  // 8: AND
+    2u8,  // 9: OR
+    1u8,  // 10: PIPE
+    21u8, // 11: FILTER
+    55u8, // 12: LBRACKET
+    0u8,  // 13: RBRACKET
+    0u8,  // 14: COMMA
+    0u8,  // 15: COLON
+    45u8, // 16: NOT
+    5u8,  // 17: NE
+    5u8,  // 18: EQ
+    5u8,  // 19: GT
+    5u8,  // 20: GTE
+    5u8,  // 21: LT
+    5u8,  // 22: LTE
+    0u8,  // 23: AT
+    0u8,  // 24: AMP
+    60u8, // 25: LPAREN
+    0u8,  // 26: RPAREN
+    50u8, // 27: LBRACE
+    0u8,  // 28: RBRACE
+    0u8, 0u8, 0u8,
+]
+
+@inline
+priv fn tok_tag_lbp(tag: u8) -> u64 {
+    TOK_LBP[tag.to_u64()].to_u64()
+}
+
+priv fn mini_tok_label(expr: str, escaped: Vec<str>, t: MiniTok) -> str {
+    match t.tag {
+        TK_IDENT => {
+            let s: view str = expr[t.off..t.end]
+            "Identifier(${s})"
+        },
+        TK_QUOTED_IDENT => {
+            if t.end != ESCAPED_STR_END {
+                let s: view str = expr[(t.off + 1u64)..t.end]
+                "QuotedIdentifier(${s})"
+            } else {
+                let s: view str = escaped[t.aux.to_u64()]
+                "QuotedIdentifier(${s})"
+            }
+        },
+        TK_NUMBER => "Number(${t.aux.to_i32()})",
+        TK_LITERAL => "Literal",
+        TK_DOT => "'.'",
+        TK_STAR => "'*'",
+        TK_FLATTEN => "'[]'",
+        TK_AND => "'&&'",
+        TK_OR => "'||'",
+        TK_PIPE => "'|'",
+        TK_FILTER => "'[?'",
+        TK_LBRACKET => "'['",
+        TK_RBRACKET => "']'",
+        TK_COMMA => "','",
+        TK_COLON => "':'",
+        TK_NOT => "'!'",
+        TK_NE => "'!='",
+        TK_EQ => "'=='",
+        TK_GT => "'>'",
+        TK_GTE => "'>='",
+        TK_LT => "'<'",
+        TK_LTE => "'<='",
+        TK_AT => "'@'",
+        TK_AMP => "'&'",
+        TK_LPAREN => "'('",
+        TK_RPAREN => "')'",
+        TK_LBRACE => "'{'",
+        TK_RBRACE => "'}'",
+        _ => "Eof",
+    }
+}
+
+/// Streaming Pratt parser state building a contiguous flat-arena `Ast` and inline `AstMeta`.
 priv struct Parser {
-    priv expr: str,
-    priv tokens: Vec<SpannedToken>,
-    priv cursor: u64,
+    priv lex_pos: u64,
+    priv cur: MiniTok,
+    priv peek: MiniTok,
+    priv has_peek: bool,
     priv last_offset: u64,
     priv depth: u64,
     priv max_depth: u64,
     priv nodes: Vec<AstNode>,
+    priv node_meta: Vec<u32>,
     priv child_ids: Vec<NodeId>,
     priv kvps: Vec<KeyValuePair>,
     priv literals: Vec<std.json.Value>,
+    priv lit_info: Vec<LitInfo>,
+    priv escaped: Vec<str>,
+    priv scratch_ids: Vec<NodeId>,
+    priv scratch_kvps: Vec<KeyValuePair>,
+    priv err: Option<JmespathError>,
 }
 
-priv fn Parser.new(expr: str, move tokens: Vec<SpannedToken>, max_depth: u64) -> Parser {
-    let tok_len: u64 = tokens.len()
+priv fn Parser.new(expr_len: u64, max_depth: u64) -> Parser {
+    let node_cap: u64 = if expr_len < 12u64 { 6u64 } else { expr_len / 3u64 + 4u64 }
+    let eof: MiniTok = MiniTok { tag: TK_EOF, aux: 0u32, off: expr_len, end: expr_len }
     Parser {
-        expr: expr.clone(),
-        tokens: move tokens,
-        cursor: 0u64,
+        lex_pos: 0u64,
+        cur: eof,
+        peek: eof,
+        has_peek: false,
         last_offset: 0u64,
         depth: 0u64,
         max_depth,
-        nodes: Vec.with_capacity<AstNode>(tok_len),
+        nodes: Vec.with_capacity<AstNode>(node_cap),
+        node_meta: Vec.with_capacity<u32>(node_cap),
         child_ids: Vec.new<NodeId>(),
         kvps: Vec.new<KeyValuePair>(),
         literals: Vec.new<std.json.Value>(),
+        lit_info: Vec.new<LitInfo>(),
+        escaped: Vec.new<str>(),
+        scratch_ids: Vec.new<NodeId>(),
+        scratch_kvps: Vec.new<KeyValuePair>(),
+        err: .None,
     }
 }
 
+priv fn Parser.fail_parse(mut p: Parser, expr: str, off: u64, move msg: str) -> ParseErr {
+    p.err = .Some(JmespathError.parse(expr, off, move msg))
+    ParseErr {}
+}
+
+priv fn Parser.fail_tok(mut p: Parser, expr: str, tok: MiniTok, msg: str) -> ParseErr {
+    let lbl: str = mini_tok_label(expr, p.escaped, tok)
+    p.err = .Some(JmespathError.parse(expr, tok.off, "${msg} -- found ${lbl}"))
+    ParseErr {}
+}
+
+priv fn Parser.fail_cur(mut p: Parser, expr: str, msg: str) -> ParseErr {
+    let tok: MiniTok = p.cur
+    p.fail_tok(expr, tok, msg)
+}
+
 @inline
-priv fn Parser.push_node(mut p: Parser, move node: AstNode) -> NodeId {
+priv fn Parser.push_node_meta(mut p: Parser, move node: AstNode, meta_bits: u32) -> NodeId {
     let idx: u32 = p.nodes.len().to_u32()
     p.nodes.push(move node)
+    p.node_meta.push(meta_bits)
     NodeId { index: idx }
 }
 
 @inline
 priv fn Parser.push_literal(mut p: Parser, move val: std.json.Value) -> u32 {
     let idx: u32 = p.literals.len().to_u32()
+    let info: LitInfo = match val {
+        .Null => .Null,
+        .Bool { value } => .Bool { val: value },
+        .Str { .. } => .Str,
+        .Number { value } => match parse_fast_i64(value.text) {
+            .Some(iv) => .Int { val: iv },
+            .None => match number_to_f64(value.text) {
+                .Some(fv) => .Float { bits: fv.to_bits() },
+                .None => .Other,
+            },
+        },
+        _ => .Other,
+    }
     p.literals.push(move val)
+    p.lit_info.push(info)
     idx
 }
 
 @inline
-priv fn Parser.peek_token(p: Parser, lookahead: u64) -> view Token {
-    let idx: u64 = p.cursor + lookahead
-    if idx < p.tokens.len() {
-        p.tokens[idx].token
+priv fn Parser.take_ident(mut p: Parser, expr: str, tok: MiniTok) -> str {
+    if tok.tag == TK_IDENT {
+        expr[tok.off..tok.end].clone()
+    } else if tok.end != ESCAPED_STR_END {
+        expr[(tok.off + 1u64)..tok.end].clone()
     } else {
-        p.tokens[p.tokens.len() - 1u64].token
+        std.Vec.replace(mut p.escaped, tok.aux.to_u64(), "") ?? ""
     }
 }
 
+/// Scans the next token from `expr` at `p.lex_pos` directly into `p.cur` (zero `sret`, zero `to_peek` branch).
+priv fn Parser.lex_cur(mut p: Parser, expr: str) fails { ParseErr } {
+    let bytes: [u8] = expr
+    let n: u64 = bytes.len()
+    let i: u64 = p.lex_pos
+    while i < n {
+        let b: u8 = bytes[i]
+        let cc: u8 = CHAR_CLASS[b.to_u64()]
+        if cc == CC_WS {
+            i += 1u64
+            continue
+        }
+        let pos: u64 = i
+        if (cc & CC_IDENT_START) != 0u8 {
+            i += 1u64
+            while i < n && (CHAR_CLASS[bytes[i].to_u64()] & CC_IDENT_CONT) != 0u8 {
+                i += 1u64
+            }
+            p.lex_pos = i
+            p.cur = MiniTok { tag: TK_IDENT, aux: 0u32, off: pos, end: i }
+            return
+        }
+        match b {
+            '.' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_DOT, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            '[' => {
+                i += 1u64
+                if i < n && bytes[i] == ']' {
+                    p.lex_pos = i + 1u64
+                    p.cur = MiniTok { tag: TK_FLATTEN, aux: 0u32, off: pos, end: i + 1u64 }
+                } else if i < n && bytes[i] == '?' {
+                    p.lex_pos = i + 1u64
+                    p.cur = MiniTok { tag: TK_FILTER, aux: 0u32, off: pos, end: i + 1u64 }
+                } else {
+                    p.lex_pos = i
+                    p.cur = MiniTok { tag: TK_LBRACKET, aux: 0u32, off: pos, end: i }
+                }
+                return
+            },
+            ']' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_RBRACKET, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            '*' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_STAR, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            '@' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_AT, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            '{' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_LBRACE, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            '}' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_RBRACE, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            '(' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_LPAREN, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            ')' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_RPAREN, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            ',' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_COMMA, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            ':' => { p.lex_pos = i + 1u64; p.cur = MiniTok { tag: TK_COLON, aux: 0u32, off: pos, end: i + 1u64 }; return },
+            '|' => {
+                i += 1u64
+                if i < n && bytes[i] == '|' {
+                    p.lex_pos = i + 1u64
+                    p.cur = MiniTok { tag: TK_OR, aux: 0u32, off: pos, end: i + 1u64 }
+                } else {
+                    p.lex_pos = i
+                    p.cur = MiniTok { tag: TK_PIPE, aux: 0u32, off: pos, end: i }
+                }
+                return
+            },
+            '&' => {
+                i += 1u64
+                if i < n && bytes[i] == '&' {
+                    p.lex_pos = i + 1u64
+                    p.cur = MiniTok { tag: TK_AND, aux: 0u32, off: pos, end: i + 1u64 }
+                } else {
+                    p.lex_pos = i
+                    p.cur = MiniTok { tag: TK_AMP, aux: 0u32, off: pos, end: i }
+                }
+                return
+            },
+            '=' => {
+                i += 1u64
+                if i < n && bytes[i] == '=' {
+                    p.lex_pos = i + 1u64
+                    p.cur = MiniTok { tag: TK_EQ, aux: 0u32, off: pos, end: i + 1u64 }
+                    return
+                } else {
+                    fail p.fail_parse(expr, pos, "'=' is not valid. Did you mean '=='?")
+                }
+            },
+            '>' => {
+                i += 1u64
+                if i < n && bytes[i] == '=' {
+                    p.lex_pos = i + 1u64
+                    p.cur = MiniTok { tag: TK_GTE, aux: 0u32, off: pos, end: i + 1u64 }
+                } else {
+                    p.lex_pos = i
+                    p.cur = MiniTok { tag: TK_GT, aux: 0u32, off: pos, end: i }
+                }
+                return
+            },
+            '<' => {
+                i += 1u64
+                if i < n && bytes[i] == '=' {
+                    p.lex_pos = i + 1u64
+                    p.cur = MiniTok { tag: TK_LTE, aux: 0u32, off: pos, end: i + 1u64 }
+                } else {
+                    p.lex_pos = i
+                    p.cur = MiniTok { tag: TK_LT, aux: 0u32, off: pos, end: i }
+                }
+                return
+            },
+            '!' => {
+                i += 1u64
+                if i < n && bytes[i] == '=' {
+                    p.lex_pos = i + 1u64
+                    p.cur = MiniTok { tag: TK_NE, aux: 0u32, off: pos, end: i + 1u64 }
+                } else {
+                    p.lex_pos = i
+                    p.cur = MiniTok { tag: TK_NOT, aux: 0u32, off: pos, end: i }
+                }
+                return
+            },
+            '"' => {
+                i += 1u64
+                let has_escape: bool = false
+                let closed: bool = false
+                let end_q: u64 = 0u64
+                while i < n {
+                    let c: u8 = bytes[i]
+                    if c == '"' {
+                        end_q = i
+                        i += 1u64
+                        closed = true
+                        break
+                    } else if c == '\\' {
+                        has_escape = true
+                        i += 1u64
+                        if i >= n { break }
+                        i += 1u64
+                    } else if c < 0x20u8 {
+                        fail p.fail_parse(expr, pos, "Unable to parse quoted identifier: unescaped control character")
+                    } else {
+                        i += 1u64
+                    }
+                }
+                if !closed {
+                    let tail: view str = expr[pos..n]
+                    fail p.fail_parse(expr, pos, "Unclosed \" delimiter: ${tail}")
+                }
+                p.lex_pos = i
+                if !has_escape {
+                    p.cur = MiniTok { tag: TK_QUOTED_IDENT, aux: 0u32, off: pos, end: end_q }
+                } else {
+                    let decoded: str = try {
+                        std.json.decode_bytes<str>(bytes[pos..(end_q + 1u64)])?
+                    } catch {
+                        std.json.Bad { expected, .. } => {
+                            let inner: view str = expr[(pos + 1u64)..end_q]
+                            fail p.fail_parse(expr, pos, "Unable to parse quoted identifier ${inner}: expected ${expected}")
+                        },
+                    }
+                    let idx: u32 = p.escaped.len().to_u32()
+                    p.escaped.push(move decoded)
+                    p.cur = MiniTok { tag: TK_QUOTED_IDENT, aux: idx, off: pos, end: ESCAPED_STR_END }
+                }
+                return
+            },
+            '\'' => {
+                i += 1u64
+                let scan: u64 = i
+                while scan < n && bytes[scan] != '\'' && bytes[scan] != '\\' {
+                    scan += 1u64
+                }
+                if scan < n && bytes[scan] == '\'' {
+                    let s: str = expr[i..scan].clone()
+                    p.lex_pos = scan + 1u64
+                    let lit_idx: u32 = p.literals.len().to_u32()
+                    p.literals.push(.Str { value: move s })
+                    p.lit_info.push(.Str)
+                    p.cur = MiniTok { tag: TK_LITERAL, aux: lit_idx, off: pos, end: scan + 1u64 }
+                    return
+                }
+                let tok_res: Token = try {
+                    let j: u64 = pos
+                    let t: Token = scan_raw_string(expr, bytes, mut j)?
+                    p.lex_pos = j
+                    move t
+                } catch {
+                    e => {
+                        p.err = .Some(move e)
+                        fail ParseErr {}
+                    },
+                }
+                match move tok_res {
+                    .Literal { value } => {
+                        let lit_idx: u32 = p.push_literal(move value)
+                        p.cur = MiniTok { tag: TK_LITERAL, aux: lit_idx, off: pos, end: p.lex_pos }
+                        return
+                    },
+                    _ => fail p.fail_parse(expr, pos, "Invalid raw string literal"),
+                }
+            },
+            '`' => {
+                i += 1u64
+                let scan: u64 = i
+                while scan < n && bytes[scan] != '`' && bytes[scan] != '\\' {
+                    scan += 1u64
+                }
+                if scan < n && bytes[scan] == '`' {
+                    let lit_start: u64 = i
+                    p.lex_pos = scan + 1u64
+                    let lit_val: std.json.Value = match parse_fast_json_literal(expr, bytes, lit_start, scan) {
+                        .Some(fast_val) => move fast_val,
+                        .None => try {
+                            std.json.Value.parse_bytes(bytes[lit_start..scan])?
+                        } catch {
+                            std.json.Bad { expected, .. } => {
+                                let inner: view str = expr[(pos + 1u64)..scan]
+                                fail p.fail_parse(expr, pos, "Unable to parse literal JSON ${inner}: expected ${expected}")
+                            },
+                        },
+                    }
+                    let lit_idx: u32 = p.push_literal(move lit_val)
+                    p.cur = MiniTok { tag: TK_LITERAL, aux: lit_idx, off: pos, end: scan + 1u64 }
+                    return
+                }
+                let tok_res: Token = try {
+                    let j: u64 = pos
+                    let t: Token = scan_json_literal(expr, bytes, mut j)?
+                    p.lex_pos = j
+                    move t
+                } catch {
+                    e => {
+                        p.err = .Some(move e)
+                        fail ParseErr {}
+                    },
+                }
+                match move tok_res {
+                    .Literal { value } => {
+                        let lit_idx: u32 = p.push_literal(move value)
+                        p.cur = MiniTok { tag: TK_LITERAL, aux: lit_idx, off: pos, end: p.lex_pos }
+                        return
+                    },
+                    _ => fail p.fail_parse(expr, pos, "Invalid JSON literal"),
+                }
+            },
+            '-' => {
+                i += 1u64
+                if i >= n || bytes[i] < '1' || bytes[i] > '9' {
+                    fail p.fail_parse(expr, pos, "'-' must be followed by numbers 1-9")
+                }
+                let acc: u64 = 0u64
+                let max_neg: u64 = 2147483648u64
+                while i < n && (CHAR_CLASS[bytes[i].to_u64()] & CC_DIGIT) != 0u8 {
+                    let d: u64 = (bytes[i] - '0').to_u64()
+                    if acc > (max_neg - d) / 10u64 {
+                        fail p.fail_parse(expr, pos, "Expected valid number")
+                    }
+                    acc = acc * 10u64 + d
+                    i += 1u64
+                }
+                p.lex_pos = i
+                let val: i32 = if acc == max_neg { std.i32.MIN } else { 0i32 - acc.to_i32() }
+                p.cur = MiniTok { tag: TK_NUMBER, aux: val.to_u32(), off: pos, end: i }
+                return
+            },
+            _ => {
+                if (cc & CC_DIGIT) != 0u8 {
+                    let acc: u64 = 0u64
+                    let max_pos: u64 = 2147483647u64
+                    while i < n && (CHAR_CLASS[bytes[i].to_u64()] & CC_DIGIT) != 0u8 {
+                        let d: u64 = (bytes[i] - '0').to_u64()
+                        if acc > (max_pos - d) / 10u64 {
+                            fail p.fail_parse(expr, pos, "Expected valid number")
+                        }
+                        acc = acc * 10u64 + d
+                        i += 1u64
+                    }
+                    p.lex_pos = i
+                    p.cur = MiniTok { tag: TK_NUMBER, aux: acc.to_u32(), off: pos, end: i }
+                    return
+                }
+                let dec = std.text.decode_char(expr, pos)
+                let bad: str = if dec.len > 0u64 { std.text.from_scalar(dec.c) } else { "?" }
+                fail p.fail_parse(expr, pos, "Invalid character: ${bad}")
+            },
+        }
+    }
+    p.lex_pos = n
+    p.cur = MiniTok { tag: TK_EOF, aux: 0u32, off: n, end: n }
+}
+
+/// Consumes `p.cur` and advances to the next token.
 @inline
-priv fn Parser.peek_offset(p: Parser, lookahead: u64) -> u64 {
-    let idx: u64 = p.cursor + lookahead
-    if idx < p.tokens.len() {
-        p.tokens[idx].offset
-    } else {
-        p.expr.len()
+priv fn Parser.advance(mut p: Parser, expr: str) -> MiniTok fails { ParseErr } {
+    let tok: MiniTok = p.cur
+    if tok.tag != TK_EOF {
+        p.last_offset = tok.off
+        if p.has_peek {
+            p.cur = p.peek
+            p.has_peek = false
+        } else {
+            p.lex_cur(expr)?
+        }
     }
+    tok
 }
 
+/// Peeks 1 token past `p.cur` (lazily filled only for `[*]` disambiguation).
 @inline
-priv fn Parser.peek_lbp(p: Parser) -> u64 {
-    p.peek_token(0u64).lbp()
-}
-
-/// Consumes and returns the current token's `(offset, token)`, taking ownership without cloning
-/// by replacing the consumed slot with `Token.Eof`.
-@inline
-priv fn Parser.advance(mut p: Parser) -> (u64, Token) {
-    if p.cursor < p.tokens.len() {
-        let idx: u64 = p.cursor
-        p.cursor += 1u64
-        let off: u64 = p.tokens[idx].offset
-        p.last_offset = off
-        let taken: SpannedToken = std.Vec.replace(mut p.tokens, idx, SpannedToken { offset: off, token: .Eof }) ?? SpannedToken { offset: off, token: .Eof }
-        (taken.offset, move taken.token)
-    } else {
-        (p.last_offset, .Eof)
+priv fn Parser.peek1_tag(mut p: Parser, expr: str) -> u8 fails { ParseErr } {
+    if !p.has_peek {
+        let saved: MiniTok = p.cur
+        p.lex_cur(expr)?
+        p.peek = p.cur
+        p.cur = saved
+        p.has_peek = true
     }
-}
-
-priv fn Parser.err_at(p: Parser, off: u64, tok: Token, msg: str) -> JmespathError {
-    JmespathError.parse(p.expr, off, "${msg} -- found ${tok.label()}")
-}
-
-priv fn Parser.err_peek(p: Parser, msg: str) -> JmespathError {
-    let off: u64 = p.peek_offset(0u64)
-    let lbl: str = p.peek_token(0u64).label()
-    JmespathError.parse(p.expr, off, "${msg} -- found ${lbl}")
-}
-
-priv fn Parser.enter_depth(mut p: Parser, off: u64) fails { JmespathError } {
-    if p.depth >= p.max_depth {
-        fail JmespathError.parse(p.expr, off, "Maximum expression nesting depth exceeded (limit ${p.max_depth})")
-    }
-    p.depth += 1u64
-}
-
-@inline
-priv fn Parser.leave_depth(mut p: Parser) {
-    if p.depth > 0u64 {
-        p.depth -= 1u64
-    }
+    p.peek.tag
 }
 
 /// Parses an expression with right binding power `rbp`.
-priv fn Parser.parse_expr(mut p: Parser, rbp: u64) -> NodeId fails { JmespathError } {
-    p.enter_depth(p.peek_offset(0u64))?
-    let left: NodeId = try {
-        let l: NodeId = p.parse_nud()?
-        while rbp < p.peek_lbp() {
-            l = p.parse_led(l)?
-        }
-        l
-    } catch {
-        e => {
-            p.leave_depth()
-            fail e
-        },
+priv fn Parser.parse_expr(mut p: Parser, expr: str, rbp: u64) -> NodeId fails { ParseErr } {
+    if p.depth >= p.max_depth {
+        fail p.fail_parse(expr, p.cur.off, "Maximum expression nesting depth exceeded (limit ${p.max_depth})")
     }
-    p.leave_depth()
+    p.depth += 1u64
+    let left: NodeId = p.parse_nud(expr)?
+    while rbp < tok_tag_lbp(p.cur.tag) {
+        left = p.parse_led(expr, left)?
+    }
+    p.depth -= 1u64
     left
 }
 
 /// Prefix / null-denotation parsing.
-priv fn Parser.parse_nud(mut p: Parser) -> NodeId fails { JmespathError } {
-    let (offset, token) = p.advance()
-    match move token {
-        .At => p.push_node(.Identity { offset }),
-        .Identifier { value } => p.push_node(.Field { offset, name: move value }),
-        .QuotedIdentifier { value } => {
-            if p.peek_token(0u64) is .Lparen {
-                fail p.err_peek("Quoted strings can't be a function name")
-            }
-            p.push_node(.Field { offset, name: move value })
-        },
-        .Star => {
-            let ident: NodeId = p.push_node(.Identity { offset })
-            p.parse_wildcard_values(ident)?
-        },
-        .Literal { value } => {
-            let lit_idx: u32 = p.push_literal(move value)
-            p.push_node(.Literal { offset, lit_idx })
-        },
-        .Lbracket => {
-            let is_idx_or_slice: bool = p.peek_token(0u64) is .Number { .. } | .Colon
-            if is_idx_or_slice {
-                p.parse_index()?
-            } else if (p.peek_token(0u64) is .Star) && (p.peek_token(1u64) is .Rbracket) {
-                let _ = p.advance()
-                let ident: NodeId = p.push_node(.Identity { offset })
-                p.parse_wildcard_index(ident)?
+priv fn Parser.parse_nud(mut p: Parser, expr: str) -> NodeId fails { ParseErr } {
+    let tok: MiniTok = p.advance(expr)?
+    let offset: u64 = tok.off
+    match tok.tag {
+        TK_AT => p.push_node_meta(.Identity { offset }, NF_VIEW_PATH | NF_PURE | NF_IDENTITY),
+        TK_IDENT => {
+            if p.cur.tag == TK_LPAREN {
+                let lp: MiniTok = p.advance(expr)?
+                let name: str = expr[tok.off..tok.end].clone()
+                let fn_id: u32 = resolve_builtin_id(name)
+                let (start, count) = p.parse_list_rparen(expr)?
+                p.push_node_meta(.Function { offset: lp.off, name: move name, args_start: start, args_len: count }, fn_id << 8u32)
             } else {
-                p.parse_multi_list(offset)?
+                p.push_node_meta(.Field { offset, name: expr[tok.off..tok.end].clone() }, NF_VIEW_PATH | NF_PURE | NF_FIELD)
             }
         },
-        .Flatten => {
-            let ident: NodeId = p.push_node(.Identity { offset })
-            p.parse_flatten(ident)?
+        TK_QUOTED_IDENT => {
+            if p.cur.tag == TK_LPAREN {
+                fail p.fail_cur(expr, "Quoted strings can't be a function name")
+            }
+            let name: str = p.take_ident(expr, tok)
+            p.push_node_meta(.Field { offset, name: move name }, NF_VIEW_PATH | NF_PURE | NF_FIELD)
         },
-        .Lbrace => {
-            let local_kvps: Vec<KeyValuePair> = Vec.new<KeyValuePair>()
+        TK_STAR => {
+            let ident: NodeId = p.push_node_meta(.Identity { offset }, NF_VIEW_PATH | NF_PURE | NF_IDENTITY)
+            p.parse_wildcard_values(expr, ident)?
+        },
+        TK_LITERAL => p.push_node_meta(.Literal { offset, lit_idx: tok.aux }, NF_VIEW_PATH | NF_PURE),
+        TK_LBRACKET => {
+            let ctag: u8 = p.cur.tag
+            if ctag == TK_NUMBER || ctag == TK_COLON {
+                p.parse_index(expr)?
+            } else if ctag == TK_STAR && p.peek1_tag(expr)? == TK_RBRACKET {
+                let _ = p.advance(expr)?
+                let ident: NodeId = p.push_node_meta(.Identity { offset }, NF_VIEW_PATH | NF_PURE | NF_IDENTITY)
+                p.parse_wildcard_index(expr, ident)?
+            } else {
+                p.parse_multi_list(expr, offset)?
+            }
+        },
+        TK_FLATTEN => {
+            let ident: NodeId = p.push_node_meta(.Identity { offset }, NF_VIEW_PATH | NF_PURE | NF_IDENTITY)
+            p.parse_flatten(expr, ident)?
+        },
+        TK_LBRACE => {
+            let base: u64 = p.scratch_kvps.len()
             loop {
-                local_kvps.push(p.parse_kvp()?)
-                let (delim_off, delim) = p.advance()
-                match delim {
-                    .Rbrace => break,
-                    .Comma => continue,
-                    other => fail p.err_at(delim_off, other, "Expected '}' or ','"),
+                let kvp: KeyValuePair = p.parse_kvp(expr)?
+                p.scratch_kvps.push(move kvp)
+                let delim: MiniTok = p.advance(expr)?
+                if delim.tag == TK_RBRACE {
+                    break
+                } else if delim.tag == TK_COMMA {
+                    continue
+                } else {
+                    fail p.fail_tok(expr, delim, "Expected '}' or ','")
                 }
             }
+            let end_k: u64 = p.scratch_kvps.len()
             let start: u32 = p.kvps.len().to_u32()
-            let count: u32 = local_kvps.len().to_u32()
-            for kv in move local_kvps {
-                p.kvps.push(move kv)
+            let count: u32 = (end_k - base).to_u32()
+            let all_pure: bool = true
+            let has_agg: bool = false
+            for k in base..end_k {
+                let taken: KeyValuePair = std.Vec.replace(
+                    mut p.scratch_kvps,
+                    k,
+                    KeyValuePair { key: "", value: NodeId { index: 0u32 } },
+                ) ?? KeyValuePair { key: "", value: NodeId { index: 0u32 } }
+                let vm: u32 = p.node_meta[taken.value.index.to_u64()]
+                if (vm & NF_PURE) == 0u32 {
+                    all_pure = false
+                }
+                let vfn: u32 = vm >> 8u32
+                if vfn == FN_SUM || vfn == FN_AVG {
+                    has_agg = true
+                }
+                p.kvps.push(move taken)
             }
-            p.push_node(.MultiHash { offset, start, len: count })
+            p.scratch_kvps.truncate(base)
+            let cnt64: u64 = count.to_u64()
+            let s64: u64 = start.to_u64()
+            let unique: bool = if cnt64 <= 16u64 {
+                let ok: bool = true
+                for a in 0u64..cnt64 {
+                    let ka: view str = p.kvps[s64 + a].key
+                    for b in (a + 1u64)..cnt64 {
+                        if p.kvps[s64 + b].key == ka {
+                            ok = false
+                            break
+                        }
+                    }
+                    if !ok { break }
+                }
+                ok
+            } else {
+                false
+            }
+            let flags: u32 = (if all_pure { NF_PURE } else { 0u32 })
+                | (if unique { NF_UNIQUE_HASH } else { 0u32 })
+                | (if has_agg { NF_HAS_AGG } else { 0u32 })
+            p.push_node_meta(.MultiHash { offset, start, len: count }, flags)
         },
-        .Ampersand => {
-            let rhs: NodeId = p.parse_expr(0u64)?
-            p.push_node(.Expref { offset, node: rhs })
+        TK_AMP => {
+            let rhs: NodeId = p.parse_expr(expr, 0u64)?
+            p.push_node_meta(.Expref { offset, node: rhs }, 0u32)
         },
-        .Not => {
-            let inner: NodeId = p.parse_expr(LBP_NOT)?
-            p.push_node(.Not { offset, node: inner })
+        TK_NOT => {
+            let inner: NodeId = p.parse_expr(expr, LBP_NOT)?
+            let flags: u32 = p.node_meta[inner.index.to_u64()] & NF_PURE
+            p.push_node_meta(.Not { offset, node: inner }, flags)
         },
-        .Filter => {
-            let ident: NodeId = p.push_node(.Identity { offset })
-            p.parse_filter(ident)?
+        TK_FILTER => {
+            let ident: NodeId = p.push_node_meta(.Identity { offset }, NF_VIEW_PATH | NF_PURE | NF_IDENTITY)
+            p.parse_filter(expr, ident)?
         },
-        .Lparen => {
-            let inner: NodeId = p.parse_expr(0u64)?
-            let (close_off, close_tok) = p.advance()
-            match close_tok {
-                .Rparen => inner,
-                other => fail p.err_at(close_off, other, "Expected ')' to close '('"),
+        TK_LPAREN => {
+            let inner: NodeId = p.parse_expr(expr, 0u64)?
+            let close: MiniTok = p.advance(expr)?
+            if close.tag == TK_RPAREN {
+                inner
+            } else {
+                fail p.fail_tok(expr, close, "Expected ')' to close '('")
             }
         },
-        other => fail p.err_at(offset, other, "Unexpected nud token"),
+        _ => fail p.fail_tok(expr, tok, "Unexpected nud token"),
     }
 }
 
 /// Infix / left-denotation parsing.
-priv fn Parser.parse_led(mut p: Parser, left: NodeId) -> NodeId fails { JmespathError } {
-    let (offset, token) = p.advance()
-    match move token {
-        .Dot => {
-            if p.peek_token(0u64) is .Star {
-                let _ = p.advance()
-                p.parse_wildcard_values(left)?
+priv fn Parser.parse_led(mut p: Parser, expr: str, left: NodeId) -> NodeId fails { ParseErr } {
+    let tok: MiniTok = p.advance(expr)?
+    let offset: u64 = tok.off
+    match tok.tag {
+        TK_DOT => {
+            if p.cur.tag == TK_STAR {
+                let _ = p.advance(expr)?
+                p.parse_wildcard_values(expr, left)?
             } else {
-                let rhs: NodeId = p.parse_dot(LBP_DOT)?
-                p.push_node(.Subexpr { offset, lhs: left, rhs })
+                let rhs: NodeId = p.parse_dot(expr, LBP_DOT)?
+                let flags: u32 = (p.node_meta[left.index.to_u64()] & p.node_meta[rhs.index.to_u64()]) & (NF_VIEW_PATH | NF_PURE)
+                p.push_node_meta(.Subexpr { offset, lhs: left, rhs }, flags)
             }
         },
-        .Lbracket => {
-            let next_kind: u8 = match p.peek_token(0u64) {
-                .Number { .. } | .Colon => 1u8,
-                .Star => 2u8,
-                _ => 0u8,
-            }
-            if next_kind == 1u8 {
-                let rhs: NodeId = p.parse_index()?
-                p.push_node(.Subexpr { offset, lhs: left, rhs })
-            } else if next_kind == 2u8 {
-                let _ = p.advance()
-                p.parse_wildcard_index(left)?
+        TK_LBRACKET => {
+            let ctag: u8 = p.cur.tag
+            if ctag == TK_NUMBER || ctag == TK_COLON {
+                let rhs: NodeId = p.parse_index(expr)?
+                let flags: u32 = (p.node_meta[left.index.to_u64()] & p.node_meta[rhs.index.to_u64()]) & (NF_VIEW_PATH | NF_PURE)
+                p.push_node_meta(.Subexpr { offset, lhs: left, rhs }, flags)
+            } else if ctag == TK_STAR {
+                let _ = p.advance(expr)?
+                p.parse_wildcard_index(expr, left)?
             } else {
-                fail p.err_peek("Expected number, ':', or '*'")
+                fail p.fail_cur(expr, "Expected number, ':', or '*'")
             }
         },
-        .Or => {
-            let rhs: NodeId = p.parse_expr(LBP_OR)?
-            p.push_node(.Or { offset, lhs: left, rhs })
+        TK_OR => {
+            let rhs: NodeId = p.parse_expr(expr, LBP_OR)?
+            let flags: u32 = (p.node_meta[left.index.to_u64()] & p.node_meta[rhs.index.to_u64()]) & NF_PURE
+            p.push_node_meta(.Or { offset, lhs: left, rhs }, flags)
         },
-        .And => {
-            let rhs: NodeId = p.parse_expr(LBP_AND)?
-            p.push_node(.And { offset, lhs: left, rhs })
+        TK_AND => {
+            let rhs: NodeId = p.parse_expr(expr, LBP_AND)?
+            let flags: u32 = (p.node_meta[left.index.to_u64()] & p.node_meta[rhs.index.to_u64()]) & NF_PURE
+            p.push_node_meta(.And { offset, lhs: left, rhs }, flags)
         },
-        .Pipe => {
-            let rhs: NodeId = p.parse_expr(LBP_PIPE)?
-            p.push_node(.Pipe { offset, lhs: left, rhs })
+        TK_PIPE => {
+            let rhs: NodeId = p.parse_expr(expr, LBP_PIPE)?
+            let flags: u32 = (p.node_meta[left.index.to_u64()] & p.node_meta[rhs.index.to_u64()]) & (NF_VIEW_PATH | NF_PURE)
+            p.push_node_meta(.Pipe { offset, lhs: left, rhs }, flags)
         },
-        .Lparen => {
-            let fn_name: Option<str> = match p.nodes[left.index.to_u64()] {
-                .Field { name, .. } => .Some(name.clone()),
-                _ => .None,
-            }
-            let .Some(name) = fn_name else {
-                fail p.err_peek("Invalid function name")
-            }
-            let local_args: Vec<NodeId> = p.parse_list_rparen()?
-            let start: u32 = p.child_ids.len().to_u32()
-            let count: u32 = local_args.len().to_u32()
-            for a in move local_args {
-                p.child_ids.push(a)
-            }
-            p.push_node(.Function { offset, name: move name, args_start: start, args_len: count })
+        TK_LPAREN => {
+            fail p.fail_cur(expr, "Invalid function name")
         },
-        .Flatten => p.parse_flatten(left)?,
-        .Filter => p.parse_filter(left)?,
-        .Eq => p.parse_comparator(offset, .Equal, left)?,
-        .Ne => p.parse_comparator(offset, .NotEqual, left)?,
-        .Gt => p.parse_comparator(offset, .GreaterThan, left)?,
-        .Gte => p.parse_comparator(offset, .GreaterThanEqual, left)?,
-        .Lt => p.parse_comparator(offset, .LessThan, left)?,
-        .Lte => p.parse_comparator(offset, .LessThanEqual, left)?,
-        other => fail p.err_at(offset, other, "Unexpected led token"),
+        TK_FLATTEN => p.parse_flatten(expr, left)?,
+        TK_FILTER => p.parse_filter(expr, left)?,
+        TK_EQ => p.parse_comparator(expr, offset, .Equal, left)?,
+        TK_NE => p.parse_comparator(expr, offset, .NotEqual, left)?,
+        TK_GT => p.parse_comparator(expr, offset, .GreaterThan, left)?,
+        TK_GTE => p.parse_comparator(expr, offset, .GreaterThanEqual, left)?,
+        TK_LT => p.parse_comparator(expr, offset, .LessThan, left)?,
+        TK_LTE => p.parse_comparator(expr, offset, .LessThanEqual, left)?,
+        _ => fail p.fail_tok(expr, tok, "Unexpected led token"),
     }
 }
 
-priv fn Parser.parse_kvp(mut p: Parser) -> KeyValuePair fails { JmespathError } {
-    let (key_off, key_tok) = p.advance()
-    let key: str = match move key_tok {
-        .Identifier { value } => move value,
-        .QuotedIdentifier { value } => move value,
-        other => fail p.err_at(key_off, other, "Expected Field to start key value pair"),
+priv fn Parser.parse_kvp(mut p: Parser, expr: str) -> KeyValuePair fails { ParseErr } {
+    let key_tok: MiniTok = p.advance(expr)?
+    if key_tok.tag != TK_IDENT && key_tok.tag != TK_QUOTED_IDENT {
+        fail p.fail_tok(expr, key_tok, "Expected Field to start key value pair")
     }
-    if !(p.peek_token(0u64) is .Colon) {
-        fail p.err_peek("Expected ':' to follow key")
+    let key: str = p.take_ident(expr, key_tok)
+    if p.cur.tag != TK_COLON {
+        fail p.fail_cur(expr, "Expected ':' to follow key")
     }
-    let _ = p.advance()
-    let val: NodeId = p.parse_expr(0u64)?
+    let _ = p.advance(expr)?
+    let val: NodeId = p.parse_expr(expr, 0u64)?
     KeyValuePair { key: move key, value: val }
 }
 
-priv fn Parser.parse_filter(mut p: Parser, lhs: NodeId) -> NodeId fails { JmespathError } {
-    let pred: NodeId = p.parse_expr(0u64)?
-    let (close_off, close_tok) = p.advance()
-    match close_tok {
-        .Rbracket => {
-            let rhs: NodeId = p.projection_rhs(LBP_FILTER)?
-            let cond: NodeId = p.push_node(.Condition { offset: p.last_offset, predicate: pred, then_node: rhs })
-            p.push_node(.Projection { offset: p.last_offset, lhs, rhs: cond })
-        },
-        other => fail p.err_at(close_off, other, "Expected ']'"),
-    }
-}
-
-priv fn Parser.parse_flatten(mut p: Parser, lhs: NodeId) -> NodeId fails { JmespathError } {
-    let rhs: NodeId = p.projection_rhs(LBP_FLATTEN)?
-    let flat: NodeId = p.push_node(.Flatten { offset: p.last_offset, node: lhs })
-    p.push_node(.Projection { offset: p.last_offset, lhs: flat, rhs })
-}
-
-priv fn Parser.parse_comparator(mut p: Parser, offset: u64, cmp: Comparator, lhs: NodeId) -> NodeId fails { JmespathError } {
-    let rhs: NodeId = p.parse_expr(LBP_CMP)?
-    p.push_node(.Comparison { offset, comparator: cmp, lhs, rhs })
-}
-
-priv fn Parser.parse_dot(mut p: Parser, lbp: u64) -> NodeId fails { JmespathError } {
-    let kind: u8 = match p.peek_token(0u64) {
-        .Lbracket => 1u8,
-        .Identifier { .. } | .QuotedIdentifier { .. } | .Star | .Lbrace | .Ampersand => 2u8,
-        _ => 0u8,
-    }
-    if kind == 1u8 {
-        let (off, _) = p.advance()
-        p.parse_multi_list(off)?
-    } else if kind == 2u8 {
-        p.parse_expr(lbp)?
+priv fn Parser.parse_filter(mut p: Parser, expr: str, lhs: NodeId) -> NodeId fails { ParseErr } {
+    let pred: NodeId = p.parse_expr(expr, 0u64)?
+    let close: MiniTok = p.advance(expr)?
+    if close.tag == TK_RBRACKET {
+        let rhs: NodeId = p.projection_rhs(expr, LBP_FILTER)?
+        let cf: u32 = (p.node_meta[pred.index.to_u64()] & p.node_meta[rhs.index.to_u64()]) & NF_PURE
+        let cond: NodeId = p.push_node_meta(.Condition { offset: p.last_offset, predicate: pred, then_node: rhs }, cf)
+        let pf: u32 = (p.node_meta[lhs.index.to_u64()] & cf) & NF_PURE
+        p.push_node_meta(.Projection { offset: p.last_offset, lhs, rhs: cond }, pf)
     } else {
-        fail p.err_peek("Expected identifier, '*', '{', '[', '&', or '[?'")
+        fail p.fail_tok(expr, close, "Expected ']'")
     }
 }
 
-priv fn Parser.projection_rhs(mut p: Parser, lbp: u64) -> NodeId fails { JmespathError } {
-    let next_lbp: u64 = p.peek_lbp()
-    let mode: u8 = match p.peek_token(0u64) {
-        .Dot => 1u8,
-        .Lbracket | .Filter => 2u8,
-        _ => if next_lbp < PROJECTION_STOP { 3u8 } else { 0u8 },
-    }
-    if mode == 1u8 {
-        let _ = p.advance()
-        p.parse_dot(lbp)?
-    } else if mode == 2u8 {
-        p.parse_expr(lbp)?
-    } else if mode == 3u8 {
-        p.push_node(.Identity { offset: p.last_offset })
-    } else {
-        fail p.err_peek("Expected '.', '[', or '[?'")
-    }
+priv fn Parser.parse_flatten(mut p: Parser, expr: str, lhs: NodeId) -> NodeId fails { ParseErr } {
+    let rhs: NodeId = p.projection_rhs(expr, LBP_FLATTEN)?
+    let ff: u32 = p.node_meta[lhs.index.to_u64()] & NF_PURE
+    let flat: NodeId = p.push_node_meta(.Flatten { offset: p.last_offset, node: lhs }, ff)
+    let pf: u32 = (ff & p.node_meta[rhs.index.to_u64()]) & NF_PURE
+    p.push_node_meta(.Projection { offset: p.last_offset, lhs: flat, rhs }, pf)
 }
 
-priv fn Parser.parse_wildcard_index(mut p: Parser, lhs: NodeId) -> NodeId fails { JmespathError } {
-    let (close_off, close_tok) = p.advance()
-    match close_tok {
-        .Rbracket => {
-            let rhs: NodeId = p.projection_rhs(LBP_STAR)?
-            p.push_node(.Projection { offset: p.last_offset, lhs, rhs })
+priv fn Parser.parse_comparator(mut p: Parser, expr: str, offset: u64, cmp: Comparator, lhs: NodeId) -> NodeId fails { ParseErr } {
+    let rhs: NodeId = p.parse_expr(expr, LBP_CMP)?
+    let flags: u32 = (p.node_meta[lhs.index.to_u64()] & p.node_meta[rhs.index.to_u64()]) & NF_PURE
+    p.push_node_meta(.Comparison { offset, comparator: cmp, lhs, rhs }, flags)
+}
+
+priv fn Parser.parse_dot(mut p: Parser, expr: str, lbp: u64) -> NodeId fails { ParseErr } {
+    match p.cur.tag {
+        TK_LBRACKET => {
+            let tok: MiniTok = p.advance(expr)?
+            p.parse_multi_list(expr, tok.off)?
         },
-        other => fail p.err_at(close_off, other, "Expected ']' for wildcard index"),
+        TK_IDENT | TK_QUOTED_IDENT | TK_STAR | TK_LBRACE | TK_AMP => {
+            p.parse_expr(expr, lbp)?
+        },
+        _ => fail p.fail_cur(expr, "Expected identifier, '*', '{', '[', '&', or '[?'"),
     }
 }
 
-priv fn Parser.parse_wildcard_values(mut p: Parser, lhs: NodeId) -> NodeId fails { JmespathError } {
-    let rhs: NodeId = p.projection_rhs(LBP_STAR)?
-    let obj_vals: NodeId = p.push_node(.ObjectValues { offset: p.last_offset, node: lhs })
-    p.push_node(.Projection { offset: p.last_offset, lhs: obj_vals, rhs })
+priv fn Parser.projection_rhs(mut p: Parser, expr: str, lbp: u64) -> NodeId fails { ParseErr } {
+    let ctag: u8 = p.cur.tag
+    if ctag == TK_DOT {
+        let _ = p.advance(expr)?
+        p.parse_dot(expr, lbp)?
+    } else if ctag == TK_LBRACKET || ctag == TK_FILTER {
+        p.parse_expr(expr, lbp)?
+    } else if tok_tag_lbp(ctag) < PROJECTION_STOP {
+        p.push_node_meta(.Identity { offset: p.last_offset }, NF_VIEW_PATH | NF_PURE | NF_IDENTITY)
+    } else {
+        fail p.fail_cur(expr, "Expected '.', '[', or '[?'")
+    }
 }
 
-priv fn Parser.parse_index(mut p: Parser) -> NodeId fails { JmespathError } {
+priv fn Parser.parse_wildcard_index(mut p: Parser, expr: str, lhs: NodeId) -> NodeId fails { ParseErr } {
+    let close: MiniTok = p.advance(expr)?
+    if close.tag == TK_RBRACKET {
+        let rhs: NodeId = p.projection_rhs(expr, LBP_STAR)?
+        let pf: u32 = (p.node_meta[lhs.index.to_u64()] & p.node_meta[rhs.index.to_u64()]) & NF_PURE
+        p.push_node_meta(.Projection { offset: p.last_offset, lhs, rhs }, pf)
+    } else {
+        fail p.fail_tok(expr, close, "Expected ']' for wildcard index")
+    }
+}
+
+priv fn Parser.parse_wildcard_values(mut p: Parser, expr: str, lhs: NodeId) -> NodeId fails { ParseErr } {
+    let rhs: NodeId = p.projection_rhs(expr, LBP_STAR)?
+    let of: u32 = p.node_meta[lhs.index.to_u64()] & NF_PURE
+    let obj_vals: NodeId = p.push_node_meta(.ObjectValues { offset: p.last_offset, node: lhs }, of)
+    let pf: u32 = (of & p.node_meta[rhs.index.to_u64()]) & NF_PURE
+    p.push_node_meta(.Projection { offset: p.last_offset, lhs: obj_vals, rhs }, pf)
+}
+
+priv fn Parser.parse_index(mut p: Parser, expr: str) -> NodeId fails { ParseErr } {
     let p0: Option<i32> = .None
     let p1: Option<i32> = .None
     let p2: Option<i32> = .None
     let pos: u64 = 0u64
     loop {
-        let (tok_off, tok) = p.advance()
-        match tok {
-            .Number { value } => {
-                if pos == 0u64 {
-                    p0 = .Some(value)
-                } else if pos == 1u64 {
-                    p1 = .Some(value)
-                } else {
-                    p2 = .Some(value)
-                }
-                if !(p.peek_token(0u64) is .Colon | .Rbracket) {
-                    fail p.err_peek("Expected ':', or ']'")
-                }
-            },
-            .Rbracket => break,
-            .Colon => {
-                if pos >= 2u64 {
-                    fail p.err_at(tok_off, .Colon, "Too many colons in slice expr")
-                }
-                pos += 1u64
-                if !(p.peek_token(0u64) is .Number { .. } | .Colon | .Rbracket) {
-                    fail p.err_peek("Expected number, ':', or ']'")
-                }
-            },
-            other => fail p.err_at(tok_off, other, "Expected number, ':', or ']'"),
+        let tok: MiniTok = p.advance(expr)?
+        if tok.tag == TK_NUMBER {
+            let value: i32 = tok.aux.to_i32()
+            if pos == 0u64 {
+                p0 = .Some(value)
+            } else if pos == 1u64 {
+                p1 = .Some(value)
+            } else {
+                p2 = .Some(value)
+            }
+            if p.cur.tag != TK_COLON && p.cur.tag != TK_RBRACKET {
+                fail p.fail_cur(expr, "Expected ':', or ']'")
+            }
+        } else if tok.tag == TK_RBRACKET {
+            break
+        } else if tok.tag == TK_COLON {
+            if pos >= 2u64 {
+                fail p.fail_tok(expr, tok, "Too many colons in slice expr")
+            }
+            pos += 1u64
+            let ctag: u8 = p.cur.tag
+            if ctag != TK_NUMBER && ctag != TK_COLON && ctag != TK_RBRACKET {
+                fail p.fail_cur(expr, "Expected number, ':', or ']'")
+            }
+        } else {
+            fail p.fail_tok(expr, tok, "Expected number, ':', or ']'")
         }
     }
     if pos == 0u64 {
         let .Some(idx) = p0 else {
-            fail JmespathError.parse(p.expr, p.last_offset, "Expected index number")
+            fail p.fail_parse(expr, p.last_offset, "Expected index number")
         }
-        p.push_node(.Index { offset: p.last_offset, idx })
+        p.push_node_meta(.Index { offset: p.last_offset, idx }, NF_VIEW_PATH | NF_PURE)
     } else {
-        let slice_node: NodeId = p.push_node(.Slice {
+        let step_v: i32 = p2 ?? 1i32
+        let sf: u32 = if step_v != 0i32 { NF_PURE } else { 0u32 }
+        let slice_node: NodeId = p.push_node_meta(.Slice {
             offset: p.last_offset,
             start: p0,
             stop: p1,
-            step: p2 ?? 1i32,
-        })
-        let rhs: NodeId = p.projection_rhs(LBP_STAR)?
-        p.push_node(.Projection { offset: p.last_offset, lhs: slice_node, rhs })
+            step: step_v,
+        }, sf)
+        let rhs: NodeId = p.projection_rhs(expr, LBP_STAR)?
+        let pf: u32 = (sf & p.node_meta[rhs.index.to_u64()]) & NF_PURE
+        p.push_node_meta(.Projection { offset: p.last_offset, lhs: slice_node, rhs }, pf)
     }
 }
 
-priv fn Parser.parse_multi_list(mut p: Parser, offset: u64) -> NodeId fails { JmespathError } {
-    let local_elems: Vec<NodeId> = p.parse_list_rbracket()?
-    if local_elems.len() == 0u64 {
-        fail JmespathError.parse(p.expr, offset, "Multi-select list cannot be empty")
+priv fn Parser.parse_multi_list(mut p: Parser, expr: str, offset: u64) -> NodeId fails { ParseErr } {
+    let (start, count) = p.parse_list_rbracket(expr)?
+    if count == 0u32 {
+        fail p.fail_parse(expr, offset, "Multi-select list cannot be empty")
     }
+    let s64: u64 = start.to_u64()
+    let c64: u64 = count.to_u64()
+    let all_pure: bool = for k in 0u64..c64 {
+        if (p.node_meta[p.child_ids[s64 + k].index.to_u64()] & NF_PURE) == 0u32 {
+            break false
+        }
+    } else {
+        true
+    }
+    p.push_node_meta(.MultiList { offset, start, len: count }, if all_pure { NF_PURE } else { 0u32 })
+}
+
+priv fn Parser.parse_list_rbracket(mut p: Parser, expr: str) -> (u32, u32) fails { ParseErr } {
+    let local: [NodeId; 8] = [NodeId { index: 0u32 }; 8]
+    let lcnt: u64 = 0u64
+    let spilled: bool = false
+    let base: u64 = 0u64
+    while p.cur.tag != TK_RBRACKET {
+        if p.cur.tag == TK_EOF {
+            fail p.fail_cur(expr, "Expected ']' to close multi-select list")
+        }
+        let item: NodeId = p.parse_expr(expr, 0u64)?
+        if !spilled && lcnt < 8u64 {
+            local[lcnt] = item
+            lcnt += 1u64
+        } else {
+            if !spilled {
+                base = p.scratch_ids.len()
+                for k in 0u64..8u64 {
+                    p.scratch_ids.push(local[k])
+                }
+                spilled = true
+            }
+            p.scratch_ids.push(item)
+        }
+        if p.cur.tag == TK_COMMA {
+            let _ = p.advance(expr)?
+            if p.cur.tag == TK_RBRACKET {
+                fail p.fail_cur(expr, "invalid token after ','")
+            }
+        } else if p.cur.tag != TK_RBRACKET {
+            fail p.fail_cur(expr, "Expected ',' or ']'")
+        }
+    }
+    let _ = p.advance(expr)?
     let start: u32 = p.child_ids.len().to_u32()
-    let count: u32 = local_elems.len().to_u32()
-    for e in move local_elems {
-        p.child_ids.push(e)
+    if !spilled {
+        for k in 0u64..lcnt {
+            p.child_ids.push(local[k])
+        }
+        return (start, lcnt.to_u32())
     }
-    p.push_node(.MultiList { offset, start, len: count })
+    let end_i: u64 = p.scratch_ids.len()
+    let count: u32 = (end_i - base).to_u32()
+    for k in base..end_i {
+        p.child_ids.push(p.scratch_ids[k])
+    }
+    p.scratch_ids.truncate(base)
+    (start, count)
 }
 
-priv fn Parser.parse_list_rbracket(mut p: Parser) -> Vec<NodeId> fails { JmespathError } {
-    let items: Vec<NodeId> = Vec.new<NodeId>()
-    while !(p.peek_token(0u64) is .Rbracket) {
-        if p.peek_token(0u64) is .Eof {
-            fail p.err_peek("Expected ']' to close multi-select list")
+priv fn Parser.parse_list_rparen(mut p: Parser, expr: str) -> (u32, u32) fails { ParseErr } {
+    let local: [NodeId; 8] = [NodeId { index: 0u32 }; 8]
+    let lcnt: u64 = 0u64
+    let spilled: bool = false
+    let base: u64 = 0u64
+    while p.cur.tag != TK_RPAREN {
+        if p.cur.tag == TK_EOF {
+            fail p.fail_cur(expr, "Expected ')' to close function argument list")
         }
-        items.push(p.parse_expr(0u64)?)
-        if p.peek_token(0u64) is .Comma {
-            let _ = p.advance()
-            if p.peek_token(0u64) is .Rbracket {
-                fail p.err_peek("invalid token after ','")
+        let item: NodeId = p.parse_expr(expr, 0u64)?
+        if !spilled && lcnt < 8u64 {
+            local[lcnt] = item
+            lcnt += 1u64
+        } else {
+            if !spilled {
+                base = p.scratch_ids.len()
+                for k in 0u64..8u64 {
+                    p.scratch_ids.push(local[k])
+                }
+                spilled = true
             }
-        } else if !(p.peek_token(0u64) is .Rbracket) {
-            fail p.err_peek("Expected ',' or ']'")
+            p.scratch_ids.push(item)
         }
-    }
-    let _ = p.advance()
-    items
-}
-
-priv fn Parser.parse_list_rparen(mut p: Parser) -> Vec<NodeId> fails { JmespathError } {
-    let items: Vec<NodeId> = Vec.new<NodeId>()
-    while !(p.peek_token(0u64) is .Rparen) {
-        if p.peek_token(0u64) is .Eof {
-            fail p.err_peek("Expected ')' to close function argument list")
-        }
-        items.push(p.parse_expr(0u64)?)
-        if p.peek_token(0u64) is .Comma {
-            let _ = p.advance()
-            if p.peek_token(0u64) is .Rparen {
-                fail p.err_peek("invalid token after ','")
+        if p.cur.tag == TK_COMMA {
+            let _ = p.advance(expr)?
+            if p.cur.tag == TK_RPAREN {
+                fail p.fail_cur(expr, "invalid token after ','")
             }
-        } else if !(p.peek_token(0u64) is .Rparen) {
-            fail p.err_peek("Expected ',' or ')'")
+        } else if p.cur.tag != TK_RPAREN {
+            fail p.fail_cur(expr, "Expected ',' or ')'")
         }
     }
-    let _ = p.advance()
-    items
+    let _ = p.advance(expr)?
+    let start: u32 = p.child_ids.len().to_u32()
+    if !spilled {
+        for k in 0u64..lcnt {
+            p.child_ids.push(local[k])
+        }
+        return (start, lcnt.to_u32())
+    }
+    let end_i: u64 = p.scratch_ids.len()
+    let count: u32 = (end_i - base).to_u32()
+    for k in base..end_i {
+        p.child_ids.push(p.scratch_ids[k])
+    }
+    p.scratch_ids.truncate(base)
+    (start, count)
 }
 
-/// Parses a JMESPath expression string into a flat-arena `Ast` with custom `max_depth`.
-pub fn parse_with_depth(expr: str, max_depth: u64) -> Ast fails { JmespathError } {
-    let tokens: Vec<SpannedToken> = tokenize(expr)?
-    let p: Parser = Parser.new(expr, move tokens, max_depth)
-    let root: NodeId = p.parse_expr(0u64)?
-    if !(p.peek_token(0u64) is .Eof) {
-        fail p.err_peek("Did not parse the complete expression")
+/// Parses `expr` and produces `(Ast, AstMeta)` in a single streaming pass with zero second walk.
+priv fn parse_compiled(expr: str, max_depth: u64) -> (Ast, AstMeta) fails { JmespathError } {
+    let p: Parser = Parser.new(expr.len(), max_depth)
+    let root: NodeId = try {
+        p.lex_cur(expr)?
+        let r: NodeId = p.parse_expr(expr, 0u64)?
+        if p.cur.tag != TK_EOF {
+            fail p.fail_cur(expr, "Did not parse the complete expression")
+        }
+        r
+    } catch {
+        _ => match move p.err {
+            .Some(e) => fail move e,
+            .None => fail JmespathError.parse(expr, p.last_offset, "Parse error"),
+        },
     }
-    Ast {
+    let ast: Ast = Ast {
         nodes: move p.nodes,
         child_ids: move p.child_ids,
         kvps: move p.kvps,
         literals: move p.literals,
         root,
     }
+    let meta: AstMeta = AstMeta {
+        node_meta: move p.node_meta,
+        lit_info: move p.lit_info,
+    }
+    (move ast, move meta)
+}
+
+/// Parses `expr` into a flat-arena `Ast` with custom `max_depth`.
+pub fn parse_with_depth(expr: str, max_depth: u64) -> Ast fails { JmespathError } {
+    let (ast, _) = parse_compiled(expr, max_depth)?
+    ast
 }
 
 /// Parses a JMESPath expression string into a flat-arena `Ast` (`max_depth = 128`).
