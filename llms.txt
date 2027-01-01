@@ -1,0 +1,29 @@
+# jmespath (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) JMESPath JSON query language (Pratt parser, flat-arena AST, all 26 built-in functions, 865/865 compliance tests)
+
+- Version: v0.2.0
+- Package name: jmespath
+- Install: `blood pkg add github:Blood-Libs/jmespath@v0.2.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/jmespath
+- Docs: https://blood-libs.github.io/jmespath/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.295 ms vs Rust 0.139 ms (0.47x Rust/Blood)
+- WASM32: Blood 0.416 ms vs Rust 0.215 ms
+- Native ELF: Blood 585.3 KiB vs Rust 501.1 KiB (+17%)
+- Peak RSS: Blood 2460 KiB vs Rust 2236 KiB (+10%)
+
+## Modules (8 source files, 11000 LOC, 27 pub fn)
+- `ast.blood` (253 LOC, 0 pub fn, 8 pub types)
+- `compare.blood` (903 LOC, 14 pub fn, 1 pub types)
+- `error.blood` (213 LOC, 0 pub fn, 4 pub types)
+- `eval.blood` (2630 LOC, 2 pub fn, 0 pub types)
+- `functions.blood` (3187 LOC, 2 pub fn, 1 pub types)
+- `lexer.blood` (638 LOC, 1 pub fn, 2 pub types)
+- `lib.blood` (143 LOC, 6 pub fn, 0 pub types)
+- `parser.blood` (1050 LOC, 2 pub fn, 0 pub types)
